@@ -25,10 +25,28 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
 import { contain, type Job } from "./job.ts"
 
 export const SHUTDOWN_GRACE_MS = 2_000
-/** One overall bound per child: the kill and its verification share it. */
+/**
+ * The nominal bound per child: the kill and its verification share it. It is not a hard
+ * ceiling on the job-less `taskkill` teardown, which adds up to two `EXIT_OBSERVATION_MS`
+ * windows on top of it — the wait for an exit that was already requested is never
+ * squeezed to zero, so a teardown that spent its budget can still end about 500 ms later.
+ */
 export const TEARDOWN_BUDGET_MS = 10_000
 /** Smallest useful poll interval while a teardown is verified. */
 const POLL_MS = 25
+/**
+ * The floor under the wait for an exit that was already requested.
+ *
+ * `teardownMs` is a nominal bound: the stdin grace wait spends it first, so a retry can
+ * start with a budget of zero. Observing an exit that a `taskkill` has already been
+ * asked for costs one bounded wait, and a zero remaining budget can only produce a false
+ * negative there: an unconfirmed teardown that keeps the registration and leaves the
+ * child counted as running. 250 ms is chosen as a round window well inside the 10 s
+ * production budget, not from a measurement of Windows' scheduling latency — the
+ * observation is a single event delivery, and the floor only has to outlast it. Cost:
+ * the job-less teardown may add up to two of these windows to its nominal bound.
+ */
+const EXIT_OBSERVATION_MS = 250
 
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
@@ -39,7 +57,11 @@ interface Registration {
    * by this process and is never signalled.
    */
   readonly taskkill?: TaskkillRunner
-  /** Test seam: a shorter wait for the job-less teardown; absent uses the budget. */
+  /**
+   * Test seam: the job-less teardown's nominal wait, plus up to two
+   * `EXIT_OBSERVATION_MS` windows; absent uses `TEARDOWN_BUDGET_MS`. It is not a hard
+   * ceiling on the teardown.
+   */
   readonly teardownMs?: number
   /**
    * The instance that started this child. Normal disposal stops the children of
@@ -123,7 +145,11 @@ export interface SpawnSeam {
    * that does nothing leaves the child running, so the teardown stays unconfirmed.
    */
   readonly taskkill?: TaskkillRunner
-  /** Test seam: the job-less teardown's total wait; absent uses `TEARDOWN_BUDGET_MS`. */
+  /**
+   * Test seam: the job-less teardown's nominal wait, plus up to two
+   * `EXIT_OBSERVATION_MS` windows; absent uses `TEARDOWN_BUDGET_MS`. It is not a hard
+   * ceiling on the teardown.
+   */
   readonly teardownMs?: number
 }
 
@@ -154,6 +180,18 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
   } finally {
     if (timer) clearTimeout(timer)
   }
+}
+
+/**
+ * The window the job-less teardown waits for an exit it has already requested: the
+ * remaining budget, floored at `EXIT_OBSERVATION_MS` so a spent budget cannot turn a
+ * delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
+ * what an unproven teardown leaves behind). Exported as the seam the wiring test drives
+ * with a value that resolves after a known delay, so the floor is proven without a
+ * child process or the scheduler that ends one.
+ */
+export function exitObservationMs(remaining: number): number {
+  return Math.max(remaining, EXIT_OBSERVATION_MS)
 }
 
 /**
@@ -345,17 +383,37 @@ async function windows(child: ChildProcess, job: Job, budget: Budget): Promise<T
 }
 
 /**
- * A job-less Windows child (`containment: "taskkill"`): there is no kernel
- * ownership to terminate, so the tree is killed with `taskkill /T /F` and the
- * child's own exit is the only proof. A teardown that never observes that exit is
- * reported unconfirmed: a descendant taskkill could no longer see is never
- * claimed gone. The registration and the retry path are kept, exactly like a job
- * whose emptiness could not be proven.
+ * What `taskkill` needs from a child, and nothing else: the exit state, the exit event,
+ * and the ability to be released from the registry. `ChildProcess` satisfies it, and so
+ * does a plain object, which is how the wiring test drives this path without starting a
+ * kernel process.
  */
-async function taskkill(child: ChildProcess, pid: number, budget: Budget, run: TaskkillRunner): Promise<Teardown> {
+export interface ExitingChild {
+  readonly pid?: number
+  readonly exitCode: number | null
+  readonly signalCode: NodeJS.Signals | null
+  once(event: "exit", listener: () => void): void
+}
+
+/**
+ * The job-less Windows teardown body.
+ *
+ * It takes the remaining budget as its one input, applies `exitObservationMs` to both
+ * waits itself, and touches no module state: the kill comes from `run`, the exit from
+ * the child. That is the whole wiring under test — a launch with a spent budget must
+ * still observe an exit the kill already caused. `taskkill` below passes its `Budget`
+ * straight through, so there is no arithmetic left at the call site to get wrong.
+ *
+ * The registration is not touched here; `taskkill` owns that, so a caller that drives
+ * this with a plain object cannot disturb the real registry.
+ */
+export async function observeTaskkillExit(
+  child: ExitingChild,
+  budget: { readonly left: number },
+  pid: number,
+  run: TaskkillRunner,
+): Promise<Teardown> {
   if (child.exitCode !== null || child.signalCode !== null) {
-    registry.delete(child)
-    settled.add(child)
     return { confirmed: true, note: "the child had already exited" }
   }
   // The exit event is the only proof; attaching before the kill means a child that ends
@@ -364,19 +422,37 @@ async function taskkill(child: ChildProcess, pid: number, budget: Budget, run: T
     if (child.exitCode !== null || child.signalCode !== null) return resolve()
     child.once("exit", () => resolve())
   })
+  // Both waits use the observation floor, not the bare remaining budget: `teardownMs`
+  // binds the nominal total, but an exit that was already requested must never be
+  // squeezed out of the observation window (`exitObservationMs`).
   // `settles` treats a rejecting or throwing runner as settled too: the exit below is
   // what decides, and a helper that failed cannot confirm anything by itself.
-  await settles(Promise.resolve().then(() => run(pid)), budget.left)
-  await settles(exited, budget.left)
+  await settles(Promise.resolve().then(() => run(pid)), exitObservationMs(budget.left))
+  await settles(exited, exitObservationMs(budget.left))
   if (child.exitCode === null && child.signalCode === null) {
     return {
       confirmed: false,
       note: "the taskkill child's exit was not observed, so its ownership is unconfirmed",
     }
   }
-  registry.delete(child)
-  settled.add(child)
   return { confirmed: true, note: "taskkill ended the child" }
+}
+
+/**
+ * A job-less Windows child (`containment: "taskkill"`): there is no kernel
+ * ownership to terminate, so the tree is killed with `taskkill /T /F` and the
+ * child's own exit is the only proof. A teardown that never observes that exit is
+ * reported unconfirmed: a descendant taskkill could no longer see is never
+ * claimed gone. The registration and the retry path are kept, exactly like a job
+ * whose emptiness could not be proven.
+ */
+async function taskkill(child: ChildProcess, pid: number, budget: Budget, run: TaskkillRunner): Promise<Teardown> {
+  const result = await observeTaskkillExit(child, budget, pid, run)
+  if (result.confirmed) {
+    registry.delete(child)
+    settled.add(child)
+  }
+  return result
 }
 
 /**

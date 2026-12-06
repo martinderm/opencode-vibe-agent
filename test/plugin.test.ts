@@ -30,6 +30,7 @@ import {
   catalogueRefresh,
   discoveryFailureLine,
   discoveryFailureLog,
+  discoveryInput,
   modelInfo,
   modelRequest,
   optionFailure,
@@ -576,6 +577,43 @@ describe("the catalogue cache", () => {
     const unparsed: Runtime = { binary: RUNTIME.binary }
     expect(catalogueFromCache(rowFor(unparsed), unparsed)).toBeDefined()
     expect(catalogueFromCache(rowFor(RUNTIME), unparsed)).toBeUndefined()
+  })
+})
+
+describe("the containment choice reaches discovery", () => {
+  // A VIBE_HOME that has no catalogue: `readLimits` then reads nothing from the user's
+  // real home, so the assertions below describe the arguments and nothing else
+  // (AGENTS.md: the suite needs no Vibe install and no network).
+  const env = { PATH: "C:\\bin", VIBE_HOME: "C:\\nonexistent-vibe-home-for-this-test" }
+
+  test("the refresh hands discovery the operator's mode", () => {
+    const signal = new AbortController().signal
+    const chosen = discoveryInput({
+      binary: "C:\\vibe\\vibe-acp.exe",
+      args: ["--flag"],
+      containment: "taskkill",
+      env,
+      signal,
+    })
+    expect(chosen.containment).toBe("taskkill")
+    expect(chosen.binary).toBe("C:\\vibe\\vibe-acp.exe")
+    expect(chosen.args).toEqual(["--flag"])
+    expect(chosen.signal).toBe(signal)
+  })
+
+  test("the Job Object mode travels as itself rather than as an absent option", () => {
+    const chosen = discoveryInput({
+      binary: "C:\\vibe\\vibe-acp.exe",
+      args: ["--flag"],
+      containment: "job",
+      env,
+      signal: new AbortController().signal,
+    })
+    // `spawn` behaves the same for absent and "job", so this asserts what the helper
+    // hands on, not a difference the child can observe: the option's own value must
+    // not turn into the absence of the key, because `discoveryInput` is the one place
+    // the choice is written down for a test to read.
+    expect(chosen.containment).toBe("job")
   })
 })
 

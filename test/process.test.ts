@@ -191,7 +191,8 @@ describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
       { ...input([HANG, join(dir(), "pid")]), containment: "taskkill" },
       {
         contain: () => undefined,
-        // A short budget keeps this case fast; absent it is the production teardown bound.
+        // A short nominal budget keeps this case fast. It is not a ceiling: the
+        // unobserved-exit wait may add up to two EXIT_OBSERVATION_MS windows on top.
         teardownMs: 200,
         taskkill: () => {},
       },
@@ -207,6 +208,48 @@ describe.skipIf(!WINDOWS)("the taskkill containment option", () => {
     await waitFor(() => (spawned.child.exitCode !== null || spawned.child.signalCode !== null ? true : undefined))
     expect((await stop(spawned.child, 0)).confirmed).toBe(true)
     expect(running()).toBe(0)
+  })
+
+  // The budget a teardown starts with has to reach the exit wait. The stdin grace comes
+  // off that same budget first, so a small grace leaves most of it for the exit wait. An
+  // exit at 400 ms is past the 250 ms floor and inside the 1 s budget, so only a teardown
+  // that carried its own remaining budget through can confirm it: a fresh or empty budget
+  // here reports the child unconfirmed and leaves it registered.
+  test("a teardown waits its own remaining budget, not just the floor", async () => {
+    const pidFile = join(dir(), "pid")
+    const spawned = spawn(
+      { ...input([HANG, pidFile]), containment: "taskkill" },
+      {
+        contain: () => undefined,
+        teardownMs: 1_000,
+        // The job-less kill: end the child after 400 ms, which is later than the floor
+        // and earlier than the remaining budget. This is what a slow real taskkill does.
+        taskkill: (pid) => {
+          setTimeout(() => {
+            try {
+              process.kill(pid, "SIGKILL")
+            } catch {
+              // Already gone.
+            }
+          }, 400)
+        },
+      },
+    )
+    const pid = Number(await waitFor(() => read(pidFile)))
+    try {
+      const teardown = await stop(spawned.child, 50)
+      expect(teardown.confirmed).toBe(true)
+      expect(teardown.note).toContain("taskkill ended the child")
+      expect(running()).toBe(0)
+      expect(alive(pid)).toBe(false)
+    } finally {
+      // A failed assertion above must not leave the child behind. The registration is a
+      // separate matter: only a further `stop` clears it, so `running()` alone would
+      // never settle here and a timeout would mask the real assertion.
+      spawned.child.kill("SIGKILL")
+      await waitFor(() => (spawned.child.exitCode !== null || spawned.child.signalCode !== null ? true : undefined))
+      await stop(spawned.child, 0)
+    }
   })
 })
 

@@ -17,6 +17,9 @@
 //     "failIdentity": true,           // _identity/read answers an error
 //     "failAccount": true,            // _account/read answers an error
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
+//     "onStdinEof": "exit" | "hang",  // what the process does when stdin closes; a
+//                                     // `"hang"` child only ends by being killed, which
+//                                     // is what an unprovable teardown needs
 //     "stallInitializeMs": 50,        // delay the handshake (fence during startup)
 //     "modeSelectsModel": "m2",       // a mode write also selects this model
 //     "inheritForeign": { "model": "m2", "thinking": "high" },
@@ -356,6 +359,12 @@ interface Script {
   /** Switch to this model, pushed unsolicited, before answering `_account/read`. */
   readonly switchOnAccount?: string
   readonly onCancel?: "hang" | "answer"
+  /**
+   * What the process does when stdin closes. The default exits, because a client that
+   * stops talking to a runtime has ended the session. `"hang"` keeps the process alive
+   * so only a kill ends it — the shape an unprovable teardown needs to be reachable.
+   */
+  readonly onStdinEof?: "exit" | "hang"
   /**
    * Take prompts without echoing them. Real Vibe journals the prompt and streams it back
    * as `user_message_chunk` before it does any work, so a silent script is the only way
@@ -1336,4 +1345,8 @@ for await (const chunk of process.stdin) {
   }
 }
 log({ ev: "stdin-eof" })
+if (script.onStdinEof === "hang") {
+  // Only a kill ends this process, which is what an unprovable teardown measures.
+  await new Promise<void>(() => {})
+}
 process.exit(0)
