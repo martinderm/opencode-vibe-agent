@@ -8,9 +8,9 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { basename, dirname, join } from "node:path"
-import { DiscoveryRefused, discover } from "../src/catalog.ts"
-import { ContainmentError, stopAll } from "../src/runtime/process.ts"
-import { AGENT } from "./lib/harness.ts"
+import { DiscoveryRefused, discover, teardownRemainder, type DiscoverInput } from "../src/catalog.ts"
+import { ContainmentError, exitObservationMs, running, settles, stopAll } from "../src/runtime/process.ts"
+import { AGENT, waitFor } from "./lib/harness.ts"
 
 /** Two models with different level sets, so a per-model answer is distinguishable. */
 const MODELS = [
@@ -42,11 +42,12 @@ function modelWrites(stateDir: string): number {
 /**
  * Discovery over a fresh scripted fixture, with the first advertised model
  * preselected. The scratch-area cases differ in what they plant around the parent;
- * the run itself is the same one every case here makes.
+ * the run itself is the same one every case here makes. `extra` is for the cases that
+ * add an input of their own (a containment mode, a discard that throws).
  */
-async function discovered() {
+async function discovered(extra: Partial<DiscoverInput> = {}) {
   const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-  const found = await discover({ binary: process.execPath, args: f.args, env: process.env })
+  const found = await discover({ binary: process.execPath, args: f.args, env: process.env, ...extra })
   return { stateDir: f.stateDir, found }
 }
 
@@ -167,6 +168,24 @@ describe("A2 discovery", () => {
       }),
     ).rejects.toThrow(ContainmentError)
   })
+
+  test.skipIf(process.platform !== "win32")(
+    "the operator's containment choice reaches the discovery child",
+    async () => {
+      // The seam makes the Job Object unavailable, so the default path must refuse
+      // (the case above). With `containment: "taskkill"` the same seam never asks for a
+      // Job: a discovery that still took the default throws ContainmentError here and
+      // returns no catalogue. Teardown ends the child on stdin EOF, so the no-op
+      // taskkill runner is never reached; `running()` is asserted to prove nothing was
+      // left behind either way.
+      const { found } = await discovered({
+        containment: "taskkill",
+        seam: { contain: null, taskkill: () => {} },
+      })
+      expect(found.models.map((model) => model.id)).toEqual(MODELS.map((model) => model.id))
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    },
+  )
 
   test("an already-aborted discovery does not run", async () => {
     const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
@@ -333,25 +352,127 @@ describe("A2 discovery", () => {
     })
   })
 
-  // Last in the file: an unprovable teardown deliberately keeps its registration,
-  // so it must not colour another test's process accounting.
-  test.skipIf(process.platform !== "win32")("a child whose tree cannot be proven gone is an error", async () => {
-    const f = fixture({ models: MODELS, initialModels: [MODELS[0]!.id] })
-    let active: number | undefined = undefined
-    const job = { active: () => active, terminate: () => {}, close: () => {} }
-    const error = await discover({
-      binary: process.execPath,
-      args: f.args,
-      env: process.env,
-      seam: { contain: () => job },
-    }).then(
-      () => undefined,
-      (cause: unknown) => cause,
-    )
-    expect(error).toBeInstanceOf(DiscoveryRefused)
-    expect(String((error as Error).message)).toContain("could not be confirmed gone")
-    // Once the job reports itself empty, the retained registration is released.
-    active = 0
-    await stopAll()
+  // What an unproven teardown says must match what still guards the tree, and that is
+  // the mechanism, not the operator's Windows option: a Job Object keeps kill-on-close,
+  // `taskkill` has none, and POSIX owns the child through its process group
+  // (ARCHITECTURE §3.5). Pure, so it runs on every platform.
+  test("an unproven teardown names the mechanism that still guards the tree", () => {
+    expect(teardownRemainder("job")).toContain("kill-on-close remains in effect")
+    expect(teardownRemainder("taskkill")).not.toContain("kill-on-close")
+    expect(teardownRemainder("taskkill")).toContain("`taskkill`")
+    expect(teardownRemainder("group")).not.toContain("kill-on-close")
+    expect(teardownRemainder("group")).toContain("process group")
+  })
+
+  // The two unprovable Windows teardowns, one per mode: the refusal's detail must match
+  // the teardown the run actually had. Both keep their registration on purpose, so each
+  // retires its own child — a leftover would colour another test's process accounting.
+  test.skipIf(process.platform !== "win32")(
+    "an unproven teardown describes what still guards the tree, per containment mode",
+    async () => {
+      // The Job Object mode: the job never reports itself empty.
+      let active: number | undefined = undefined
+      const job = { active: () => active, terminate: () => {}, close: () => {} }
+      try {
+        const withJob = await discover({
+          binary: process.execPath,
+          args: fixture({ models: MODELS, initialModels: [MODELS[0]!.id] }).args,
+          env: process.env,
+          seam: { contain: () => job },
+        }).then(
+          () => undefined,
+          (cause: unknown) => cause,
+        )
+        expect(withJob).toBeInstanceOf(DiscoveryRefused)
+        const jobText = withJob instanceof Error ? withJob.message : String(withJob)
+        expect(jobText).toContain("could not be confirmed gone")
+        // The Job Object is holding the tree here, so that promise is true and is made.
+        expect(jobText).toContain("kill-on-close remains in effect")
+      } finally {
+        // The job never empties while `active` is not zero, so a failed assertion above
+        // must not leave the child and its registration behind.
+        active = 0
+        await stopAll()
+      }
+
+      // The job-less mode: the runner confirms nothing, because nothing was observed.
+      // This child does not exit on stdin EOF, so the teardown cannot prove it gone;
+      // without `onStdinEof: "hang"` it would exit within the budget and the refusal
+      // would never happen. `teardownMs: 1` is the adversarial budget: the first
+      // teardown spends it on the stdin grace wait, so the retry that `stopAll` runs
+      // starts with nothing left (`runtime/process.ts`). It must still observe the
+      // killed child's exit, which is what retires the retained registration; a
+      // teardown that cannot see that exit at any budget would leave the registration
+      // and `running()` would never return to zero.
+      const hanging = fixture({
+        models: MODELS,
+        initialModels: [MODELS[0]!.id],
+        onStdinEof: "hang",
+      })
+      try {
+        const jobless = await discover({
+          binary: process.execPath,
+          args: hanging.args,
+          env: process.env,
+          containment: "taskkill",
+          seam: { contain: null, taskkill: () => {}, teardownMs: 1 },
+        }).then(
+          () => undefined,
+          (cause: unknown) => cause,
+        )
+        expect(jobless).toBeInstanceOf(DiscoveryRefused)
+        const joblessText = jobless instanceof Error ? jobless.message : String(jobless)
+        expect(joblessText).toContain("could not be confirmed gone")
+        expect(joblessText).not.toContain("kill-on-close")
+        expect(joblessText).toContain("`taskkill`")
+      } finally {
+        // The child outlives stdin EOF, so a failed assertion above must not leave it running.
+        for (const entry of log(hanging.stateDir)) {
+          if (entry.ev === "start" && typeof entry.pid === "number") {
+            try {
+              process.kill(entry.pid, "SIGKILL")
+            } catch {
+              // Already gone.
+            }
+          }
+        }
+        await stopAll()
+      }
+      expect(await waitFor(() => (running() === 0 ? true : undefined))).toBe(true)
+    },
+  )
+
+  // Beleg 3, the deterministic half. The teardown's failure mode is a wait that is too
+  // short, not a child that misbehaves: the retry in the case above asks `taskkill` for an
+  // exit with a spent budget, and `settles` gives up before the exit event can be
+  // delivered. Driving a real child to prove that measures the scheduler. So this drives
+  // the wiring itself — `exitObservationMs` builds the window `taskkill` passes to
+  // `settles` — with a value that settles 120 ms after the call. At a zero floor the
+  // window collapses and the wait reports "not settled"; at the shipped 250 ms floor the
+  // window outlasts the delay and the value is seen. Both halves are pure time, no child.
+  test("the exit-observation floor is what lets a late exit be seen", async () => {
+    // 120 ms sits between the two windows: too late for a collapsed one, early for 250.
+    const settlesLate = async (remaining: number) => {
+      let delivered: string | undefined
+      // Deliberately ref'd: `settles` unrefs its own timer, so a run with both unref'd
+      // would have nothing keeping the loop alive and the value would never arrive.
+      const late = new Promise<string>((resolve) => {
+        setTimeout(() => resolve("the child's exit"), 120)
+      })
+      const seen = await settles(
+        late.then((value) => {
+          delivered = value
+        }),
+        exitObservationMs(remaining),
+      )
+      return { seen, delivered }
+    }
+
+    // A spent budget: the window is the floor, so the exit is observed.
+    expect(await settlesLate(0)).toEqual({ seen: true, delivered: "the child's exit" })
+    // The window is the budget when the budget is larger, and the floor is 250 ms.
+    expect(exitObservationMs(0)).toBe(250)
+    expect(exitObservationMs(5)).toBe(250)
+    expect(exitObservationMs(10_000)).toBe(10_000)
   })
 })

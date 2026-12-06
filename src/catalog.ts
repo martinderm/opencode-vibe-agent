@@ -67,6 +67,14 @@ export interface DiscoverInput {
   readonly args?: readonly string[]
   readonly env: NodeJS.ProcessEnv
   readonly seam?: SpawnSeam
+  /**
+   * How the discovery child is owned (ARCHITECTURE §3.5). Discovery runs one short
+   * child per refresh, so it must follow the operator's containment choice exactly
+   * like a session: `"taskkill"` is the documented Windows opt-in for a host without
+   * `bun:ffi`, and the default still refuses a child it cannot contain. Left out, the
+   * child takes the same default a session does, which is the Job Object.
+   */
+  readonly containment?: "job" | "taskkill"
   /** Teardown: a starting discovery child is closed instead of awaited. */
   readonly signal?: AbortSignal
   /**
@@ -165,6 +173,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     binary: input.binary,
     args: input.args,
     seam: input.seam,
+    containment: input.containment,
     cwd,
     env: input.env,
     owner: OWNER,
@@ -224,7 +233,7 @@ async function session(input: DiscoverInput, cwd: string): Promise<Discovery> {
     throw error
   } finally {
     input.signal?.removeEventListener("abort", onAbort)
-    const cleanup = await closed(client)
+    const cleanup = await closed(client, input.containment ?? "job")
     if (cleanup !== undefined) throw withCleanup(failure, cleanup)
   }
 }
@@ -234,25 +243,56 @@ function option(options: readonly ConfigOption[], id: string): ConfigOption | un
 }
 
 /**
+ * What still guards a discovery child's tree after a teardown that proved nothing.
+ *
+ * The mechanism decides, not the operator's Windows option: on POSIX `spawn` ignores
+ * `containment` and the child is spawned detached, so its process group is the owner
+ * (`runtime/process.ts`, README). Windows is a Job Object whose kill-on-close remains
+ * in effect, or `containment: "taskkill"`, which has none — that is the cost the opt-in
+ * documents (ARCHITECTURE §3.5). Claiming kill-on-close there would present as enforced
+ * something the operator traded away (`AGENTS.md`).
+ */
+export type TeardownMechanism = "job" | "taskkill" | "group"
+
+export function teardownRemainder(mechanism: TeardownMechanism): string {
+  if (mechanism === "taskkill") {
+    // stdin EOF also ends the child, so `taskkill` is not the only thing that does.
+    return "The job-less child is ended by `taskkill` or stdin EOF, and this teardown proved no exit."
+  }
+  if (mechanism === "group") {
+    return "The process group was signalled, and this teardown did not observe the tree's exit."
+  }
+  return "The Job Object's kill-on-close remains in effect."
+}
+
+/**
  * Closes the discovery child and reports why its tree is not proven gone, or
  * `undefined` when it is: the catalogue would otherwise describe a session whose
  * orphan is still running, so a throwing close and an absent teardown are errors
  * too, not notes.
  */
-async function closed(client: AcpClient): Promise<DiscoveryRefused | undefined> {
+async function closed(
+  client: AcpClient,
+  containment: "job" | "taskkill",
+): Promise<DiscoveryRefused | undefined> {
+  // On POSIX `spawn` ignores `containment` and the detached process group owns the
+  // tree, so the mechanism the refusal describes has to be derived here, not passed on.
+  const mechanism: TeardownMechanism =
+    process.platform !== "win32" ? "group" : containment === "taskkill" ? "taskkill" : "job"
+  const remaining = teardownRemainder(mechanism)
   let teardown: Teardown | undefined
   try {
     teardown = await client.close()
   } catch (error) {
     return new DiscoveryRefused(
       `vibe-agent: the discovery child could not be closed (${message(error)}), so its tree is not proven gone. ` +
-        "The Job Object's kill-on-close remains in effect.",
+        remaining,
     )
   }
   if (teardown?.confirmed === true) return undefined
   return new DiscoveryRefused(
     `vibe-agent: the discovery process tree could not be confirmed gone (${teardown?.note ?? "no teardown report"}). ` +
-      "The Job Object's kill-on-close remains in effect.",
+      remaining,
   )
 }
 

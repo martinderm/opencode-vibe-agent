@@ -25,10 +25,28 @@ import { spawn as nodeSpawn, type ChildProcess } from "node:child_process"
 import { contain, type Job } from "./job.ts"
 
 export const SHUTDOWN_GRACE_MS = 2_000
-/** One overall bound per child: the kill and its verification share it. */
+/**
+ * The nominal bound per child: the kill and its verification share it. It is not a hard
+ * ceiling on the job-less `taskkill` teardown, which adds up to two `EXIT_OBSERVATION_MS`
+ * windows on top of it — the wait for an exit that was already requested is never
+ * squeezed to zero, so a teardown that spent its budget can still end about 500 ms later.
+ */
 export const TEARDOWN_BUDGET_MS = 10_000
 /** Smallest useful poll interval while a teardown is verified. */
 const POLL_MS = 25
+/**
+ * The floor under the wait for an exit that was already requested.
+ *
+ * `teardownMs` bounds the whole teardown, and the stdin grace wait spends it first; a
+ * retry then starts with a budget of zero. Observing an exit that a `taskkill` has
+ * already been asked for is cheap — the event is usually delivered within a poll or
+ * two — so a zero remaining budget can only produce a false negative: an unconfirmed
+ * teardown that keeps the registration, leaves `running()` above zero, and hands the
+ * next caller the same failure again. 250 ms is far above Windows' scheduling latency
+ * for a killed process and far below the 10 s production bound, so it costs nothing in
+ * the normal path and still leaves a real, bounded window in the spent-budget path.
+ */
+const EXIT_OBSERVATION_MS = 250
 
 interface Registration {
   /** Windows tree containment. Absent on POSIX, where the group is the owner. */
@@ -154,6 +172,18 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
   } finally {
     if (timer) clearTimeout(timer)
   }
+}
+
+/**
+ * The window the job-less teardown waits for an exit it has already requested: the
+ * remaining budget, floored at `EXIT_OBSERVATION_MS` so a spent budget cannot turn a
+ * delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
+ * what an unproven teardown leaves behind). Exported as the seam the wiring test drives
+ * with a value that resolves after a known delay, so the floor is proven without a
+ * child process or the scheduler that ends one.
+ */
+export function exitObservationMs(remaining: number): number {
+  return Math.max(remaining, EXIT_OBSERVATION_MS)
 }
 
 /**
@@ -364,10 +394,13 @@ async function taskkill(child: ChildProcess, pid: number, budget: Budget, run: T
     if (child.exitCode !== null || child.signalCode !== null) return resolve()
     child.once("exit", () => resolve())
   })
+  // Both waits use the observation floor, not the bare remaining budget: `teardownMs`
+  // bounds the total, but an exit that was already requested must never be squeezed out
+  // of the observation window (`exitObservationMs`).
   // `settles` treats a rejecting or throwing runner as settled too: the exit below is
   // what decides, and a helper that failed cannot confirm anything by itself.
-  await settles(Promise.resolve().then(() => run(pid)), budget.left)
-  await settles(exited, budget.left)
+  await settles(Promise.resolve().then(() => run(pid)), exitObservationMs(budget.left))
+  await settles(exited, exitObservationMs(budget.left))
   if (child.exitCode === null && child.signalCode === null) {
     return {
       confirmed: false,
