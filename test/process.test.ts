@@ -9,7 +9,16 @@ import { describe, expect, test } from "bun:test"
 import { existsSync, mkdtempSync, readFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join } from "node:path"
-import { ContainmentError, running, spawn, stop, stopAll, type SpawnInput } from "../src/runtime/process.ts"
+import {
+  ContainmentError,
+  observeGroupExit,
+  running,
+  spawn,
+  stop,
+  stopAll,
+  type SpawnInput,
+} from "../src/runtime/process.ts"
+import { exitingChild } from "./lib/exiting.ts"
 
 const HANG = join(import.meta.dir, "fake", "hang.ts")
 const IDLE = join(import.meta.dir, "fake", "idle.ts")
@@ -162,6 +171,62 @@ describe.skipIf(!WINDOWS)("the Windows job object", () => {
     const teardown = await stop(spawned.child, 50)
     expect(teardown.confirmed).toBe(true)
     expect(Date.now() - started).toBeLessThan(5_000)
+  })
+})
+
+// The POSIX group teardown, driven the way the Windows one is: a child-shaped object and a signal
+// this test chooses, so no process group and no registry are involved. The delay is the point —
+// it separates the observation floor from a budget larger than it.
+//
+// What it proves: the group was signalled and its exit is on the way, so a budget that is nearly
+// spent must not give up before the delivery arrives, and a larger budget must still win over the
+// floor. It does not prove that `posix` hands over its own `Budget`; that is the one call site, and
+// it passes the same object the stdin grace already spent.
+describe("the POSIX group wait", () => {
+  // A fresh child per case, because an observed exit is terminal.
+  const spend = (left: number, delayMs: number) => {
+    const child = exitingChild()
+    return observeGroupExit(child, { left }, 4242, () => {
+      setTimeout(() => child.end(0), delayMs)
+    })
+  }
+
+  test("an exit on its way is observed even from a spent budget", async () => {
+    // 120 ms is past the floor's own delivery, so a bare `budget.left` of 0 gives up first and
+    // reports the group unconfirmed — which is what this case exists to prevent.
+    expect(await spend(0, 120)).toEqual({ confirmed: true, note: "the process group was signalled" })
+  })
+
+  test("a budget larger than the floor keeps its own window", async () => {
+    expect(await spend(1_000, 400)).toEqual({ confirmed: true, note: "the process group was signalled" })
+  })
+
+  test("an exit that never arrives is unconfirmed, and bounded", async () => {
+    expect(await spend(0, 400)).toEqual({
+      confirmed: false,
+      note: "the process group 4242 did not report its exit",
+    })
+  })
+
+  test("a group that is already empty is the caller's to confirm", async () => {
+    // `process.kill(-pid)` throws when the group is gone, so the seam answers nothing and
+    // leaves the registry to `posix`: a plain object passed here can never disturb it.
+    expect(
+      await observeGroupExit(exitingChild(), { left: 1_000 }, 4242, () => {
+        throw new Error("ESRCH")
+      }),
+    ).toBeUndefined()
+  })
+
+  test("a child that already exited needs no wait at all", async () => {
+    // The group is signalled even when the root is gone, and an exit already recorded is
+    // observed immediately: nothing here waits on an event that will never be emitted again.
+    const child = exitingChild()
+    child.end(0)
+    expect(await observeGroupExit(child, { left: 0 }, 4242, () => {})).toEqual({
+      confirmed: true,
+      note: "the process group was signalled",
+    })
   })
 })
 

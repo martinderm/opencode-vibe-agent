@@ -14,6 +14,8 @@ this file is wrong and should be fixed in the same commit.
 | Path | What lives there |
 | --- | --- |
 | `src/plugin.ts` | OpenCode plugin entry: registration, discovery, hooks, disposal |
+| `src/tui.ts` | TUI entrypoint: the startup notices, toasted where a plugin has a surface (§3.10) |
+| `src/notify.ts`, `src/log.ts`, `src/settings.ts` | One sender for warnings and errors (§3.11), the bounded log file it writes; the plugin's own config file (§3.12) |
 | `src/acp/` | ACP client, the per-session child and Vibe session, permission relay |
 | `src/model/` | `LanguageModelV3` adapter, stream conversion, prompt rendering, context limits |
 | `src/runtime/` | locating `vibe-acp`, spawning and containing it, generation routing |
@@ -44,7 +46,7 @@ Vibe is installed and authenticated separately, and the plugin never downloads i
 uv tool install mistral-vibe     # or: uv tool upgrade mistral-vibe
 ```
 
-The 0.3.0 line requires `vibe-acp` 3.2.0 or newer. It resolves the binary from the plugin's `binary` option,
+The 0.4.0 line requires `vibe-acp` 3.2.0 or newer. It resolves the binary from the plugin's `binary` option,
 `VIBE_ACP_PATH`, the absolute entries of `PATH`, or the `uv` tool directory, instead of T3 Code's managed copy.
 
 The test suite needs none of that: no Vibe, no account, no network, no model call.

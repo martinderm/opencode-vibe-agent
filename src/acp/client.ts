@@ -3,10 +3,10 @@
 // Thin on purpose. It knows how to start a contained child, speak the ACP
 // methods this adapter uses plus Vibe's `_identity/read` and `_account/read`
 // extensions, hear its `_session/retrying` one, and answer
-// `session/request_permission` through a callback the session owns. It decides
-// nothing: no tool is enabled here, no permission is granted here, and no
-// capability is advertised that would let Vibe act through the client (no fs, no
-// terminal, no elicitation).
+// `session/request_permission` and `elicitation/create` through callbacks the
+// session owns. It decides nothing: no tool is enabled here, no permission is
+// granted here, and no capability is advertised that would let Vibe act through
+// the client (no fs, no terminal; elicitation is a question form only, §4.7).
 //
 // The extensions are wire names, not Vibe method names: an ACP extension request
 // must begin with `_`, and the router strips it before Vibe's handler matches the
@@ -18,6 +18,7 @@
 // The client identity is honest: Vibe reports it upstream, so it is never spoofed.
 
 import type { ChildProcess } from "node:child_process"
+import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
 import { Tail, sanitize } from "../redact.ts"
@@ -28,15 +29,27 @@ import type { McpServerEntry } from "./bridge.ts"
 export interface RuntimeCapabilities {
   /** `agentCapabilities.promptCapabilities.image`: image blocks are accepted. */
   readonly image: boolean
+  /** `agentCapabilities.sessionCapabilities.fork`: `session/fork` is served. */
+  readonly fork: boolean
 }
 
 /** Nothing is assumed: a runtime that says nothing about images takes text only. */
-const TEXT_ONLY: RuntimeCapabilities = { image: false }
+const TEXT_ONLY: RuntimeCapabilities = { image: false, fork: false }
 
 function capabilitiesOf(answer: unknown): RuntimeCapabilities {
-  const agent = (answer as { agentCapabilities?: { promptCapabilities?: { image?: unknown } } } | undefined)
-    ?.agentCapabilities
-  return { image: agent?.promptCapabilities?.image === true }
+  const agent = (answer as {
+    agentCapabilities?: {
+      promptCapabilities?: { image?: unknown }
+      sessionCapabilities?: { fork?: unknown }
+    }
+  } | undefined)?.agentCapabilities
+  return {
+    image: agent?.promptCapabilities?.image === true,
+    // ACP says the capability is an object when it is served. The object is
+    // reserved for future fork options, so its presence — not a field in it — is
+    // the answer this build reads.
+    fork: agent?.sessionCapabilities?.fork !== undefined && agent.sessionCapabilities.fork !== null,
+  }
 }
 
 export interface SessionUpdateNotification {
@@ -72,6 +85,18 @@ export interface AcpClientInput {
   readonly onRetrying?: (notification: RetryingNotification) => void
   /** Every `session/request_permission`; the answer is an option id or a cancel. */
   readonly onPermission: (params: PermissionRequest) => Promise<PermissionAnswer>
+  /**
+   * Every `elicitation/create` this child sends. Present only when the plugin
+   * has a form surface to show it in; absent means the capability is not
+   * advertised and the request is refused.
+   */
+  readonly onElicitation?: (request: CreateElicitationRequest, signal: AbortSignal) => Promise<CreateElicitationResponse>
+  /**
+   * Whether `initialize` advertises form elicitation (`elicitation.form`). A
+   * caller that discovers its form surface while the child boots sets it with
+   * `advertiseElicitation` before the handshake.
+   */
+  readonly elicitation?: boolean
   readonly seam?: SpawnSeam
   /** The instance that owns this child; `process.stopAll(owner)` stops only its own. */
   readonly owner?: symbol
@@ -122,24 +147,56 @@ interface Connection {
   readonly closed: Promise<void>
 }
 
+/**
+ * One child, the containment it sits in, and the ACP connection over it (§3.1). A client
+ * holds one of these at a time; a handshake that cannot be finished on the child it started
+ * with replaces the whole tree, because a connection never reopens.
+ */
+interface Tree {
+  readonly child: ChildProcess
+  readonly job?: { active(): number | undefined; terminate(): void }
+  readonly connection: Connection
+  /** False once this tree was replaced: its exit and its close belong to a child nobody holds. */
+  listening: boolean
+  /** Set when its connection ended; every request written after that fails on a dead pipe. */
+  ended: boolean
+}
+
 export class AcpClient {
   private readonly errors = new Tail()
-  /** Set synchronously by `start`, before the first request can be awaited. */
-  private connection!: Connection
-  /** The one handler for this child's own exit, registered by the owner. */
+  /** The child this client holds now; `connect` fills it before the first request can be awaited. */
+  private tree!: Tree
+  /** The one handler for the held child's own exit, registered by the owner. */
   private exitHandler?: () => void
   /** What this runtime said it takes; text only until `initialize` says otherwise. */
   private runtime: RuntimeCapabilities = TEXT_ONLY
+  /**
+   * Whether `initialize` advertises form elicitation (§4.7). Settable until the
+   * handshake, because the form surface is discovered while the child boots; a
+   * runtime that refuses the unstable capability clears it again.
+   */
+  private elicitation: boolean
+  /**
+   * Whether this client ever put the capability in a handshake. Only that can be refused,
+   * and only a refusal has a retry to give, so a client that never offered it has none.
+   */
+  private offered: boolean
+  /**
+   * Set while `initialize` runs. The handshake is the one request that reads its own
+   * failure and starts over, so the owner is told about a connection that ended under it
+   * once the handshake has decided what that close meant (§3.1, §4.7).
+   */
+  private handshaking = false
+  /** Whether the handshake in flight was answered by the runtime with a refusal. */
+  private refused = false
+  /** What this client was started with; a replacement child is started the same way. */
+  private readonly input: AcpClientInput
 
-  private readonly child: ChildProcess
-  private readonly job?: { active(): number | undefined; terminate(): void }
-
-  private constructor(
-    child: ChildProcess,
-    job?: { active(): number | undefined; terminate(): void },
-  ) {
-    this.child = child
-    this.job = job
+  private constructor(input: AcpClientInput) {
+    this.input = input
+    this.elicitation = input.elicitation === true
+    this.offered = this.elicitation
+    this.connect()
   }
 
   /**
@@ -148,21 +205,29 @@ export class AcpClient {
    * close ends the child.
    */
   static start(input: AcpClientInput): AcpClient {
+    return new AcpClient(input)
+  }
+
+  /**
+   * Starts one child and wires its streams and callbacks. The only place a child is
+   * created: `restart` runs it again, once the tree it replaced has been proven gone.
+   */
+  private connect(): void {
+    const input = this.input
     const spawned = spawn(
       {
         binary: input.binary,
-        ...(input.args ? { args: input.args } : {}),
+        ...(input.args ? { args: input.args } : undefined),
         cwd: input.cwd,
         env: input.env,
         containment: input.containment,
-        ...(input.owner === undefined ? {} : { owner: input.owner }),
+        ...(input.owner === undefined ? undefined : { owner: input.owner }),
       },
       input.seam ?? {},
     )
     const child = spawned.child
-    const client = new AcpClient(child, spawned.job)
     child.stdin?.on("error", () => {})
-    child.stderr?.on("data", (chunk: Buffer) => client.errors.push(chunk.toString("utf8")))
+    child.stderr?.on("data", (chunk: Buffer) => this.errors.push(chunk.toString("utf8")))
 
     const readable = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -204,6 +269,10 @@ export class AcpClient {
         if (answer === "cancelled") return { outcome: { outcome: "cancelled" as const } }
         return { outcome: { outcome: "selected" as const, optionId: answer.optionId } }
       })
+      .onRequest("elicitation/create", async ({ params, signal }) => {
+        if (input.onElicitation === undefined) return { action: "decline" as const }
+        return input.onElicitation(params, signal)
+      })
       .onNotification("session/update", ({ params }) => {
         input.onUpdate(params as unknown as SessionUpdateNotification)
       })
@@ -221,12 +290,15 @@ export class AcpClient {
         ({ params }) => input.onRetrying?.(params),
       )
 
-    client.connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
+    const connection = app.connect(ndJsonStream(writable, readable)) as unknown as Connection
+    const tree: Tree = { child, job: spawned.job, connection, listening: true, ended: false }
+    this.tree = tree
     child.once("exit", () => {
-      // The owner hears about the exit first: its retirement kills whatever the
-      // child left behind, and it is guarded by client identity there.
-      client.exitHandler?.()
-      client.connection.close(new Error("vibe-acp exited"))
+      // The stream is closed first so nothing waits on it, and the owner is told before any
+      // of those rejections is handled: its retirement kills whatever the child left behind,
+      // and it is guarded by client identity there.
+      connection.close(new Error("vibe-acp exited"))
+      this.treeEnded(tree)
     })
     // A runtime can close the ACP stream and stay alive — a denied or closed stdout leaves
     // exactly that — and this connection never reopens: every later request is rejected on
@@ -237,10 +309,19 @@ export class AcpClient {
     // Both signals can fire for one end: the exit handler closes the connection, which
     // resolves `closed`. The handler is guarded by client identity in the owner, so the
     // second call is a no-op, and a discovery client registers none at all.
-    void client.connection.closed.then(() => {
-      client.exitHandler?.()
+    void connection.closed.then(() => {
+      this.treeEnded(tree)
     })
-    return client
+  }
+
+  /** Records that one tree's connection ended, and reports it unless a handshake is reading it. */
+  private treeEnded(tree: Tree): void {
+    tree.ended = true
+    // A tree this client replaced is not the owner's, and one a handshake is reading is
+    // decided there: `initialize` reports the close itself once it knows whether the child
+    // was replaced or abandoned, so the owner never retires a child that is being replaced.
+    if (!tree.listening || this.handshaking) return
+    this.exitHandler?.()
   }
 
   /** Registers the one handler for this child's own exit. */
@@ -253,17 +334,124 @@ export class AcpClient {
     return this.errors.read(cap)
   }
 
+  /**
+   * The handshake, and the one retry an UNSTABLE capability earns (§4.7). Not every runtime's
+   * ACP schema carries `elicitation`, so one can refuse `initialize` outright: the same child
+   * is asked again without the field, and `question` stays on the host-tool bridge (§4.6). A
+   * runtime can also close the connection over it, and a closed connection never reopens
+   * (§3.1) — the retry would be written into a dead pipe, and the turn would fail on it — so
+   * that refusal is answered by a child of its own, without the capability, with the tree it
+   * replaced proven gone first (§3.5).
+   */
   async initialize(): Promise<RuntimeCapabilities> {
-    const answer = await this.request("initialize", {
-      protocolVersion: PROTOCOL_VERSION,
-      // No fs, no terminal, no elicitation: Vibe reaches the workspace only
-      // through its own contained tools (ARCHITECTURE §3.1).
-      clientCapabilities: {},
-      clientInfo: CLIENT_INFO,
-    })
+    this.handshaking = true
+    this.refused = false
+    let answer: unknown
+    let replaced = false
+    try {
+      for (;;) {
+        const advertised = this.elicitation
+        try {
+          answer = await this.request("initialize", {
+            protocolVersion: PROTOCOL_VERSION,
+            // No fs and no terminal: Vibe reaches the workspace only through its own
+            // contained tools (ARCHITECTURE §3.1). Form elicitation is advertised only
+            // when this activation has OpenCode's own form surface to show it in
+            // (§4.7), so Vibe's `ask_user_question` is enabled without a second UI.
+            clientCapabilities: advertised ? { elicitation: { form: {} } } : {},
+            clientInfo: CLIENT_INFO,
+          })
+          break
+        } catch (error) {
+          if (advertised) {
+            this.elicitation = false
+            // Only the runtime's own answer can be a refusal, and only a refusal is worth
+            // another child: a transport failure is a child that ended, which its owner
+            // retires and the next turn replaces (§3.1, §4.7).
+            // SAFETY: the code the SDK copies onto a failure is its JSON-RPC number, and it is
+            // read as `unknown` here — nothing that is not a finite number counts as an answer.
+            const answer = error as { readonly code?: unknown }
+            this.refused = Number.isFinite(answer.code)
+          }
+          // A refusal that left the connection open is retried on the same child; one that
+          // ended it is a different answer, because a connection never reopens (§3.1).
+          const ended = this.refused && !replaced && (await this.endedUnder())
+          if (!ended) {
+            if (!advertised) throw error
+            continue
+          }
+          replaced = true
+          await this.restart()
+        }
+      }
+    } finally {
+      this.handshaking = false
+      // Whatever the handshake could not answer reaches the owner now, once: a child that
+      // was replaced is not reported, because it was replaced rather than abandoned.
+      if (this.tree.ended) this.exitHandler?.()
+    }
     // The runtime's own answer decides what a prompt may carry (ARCHITECTURE §3.2).
     this.runtime = capabilitiesOf(answer)
     return this.runtime
+  }
+
+  /**
+   * Whether the connection under this client has ended. A close that is already under way is
+   * given one turn of the event loop to be seen: the request it rejects and the `closed`
+   * promise it resolves come from the same event, and the promise is delivered second, so a
+   * rejection can be read while the close that caused it is still unrecorded.
+   */
+  private async endedUnder(): Promise<boolean> {
+    if (this.tree.ended) return true
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 0)
+      timer.unref?.()
+    })
+    return this.tree.ended
+  }
+
+  /**
+   * Ends the tree this client holds and starts one in its place, without the elicitation
+   * capability. The close is bounded by `stop`, and a tree that cannot be proven gone refuses
+   * the replacement instead of standing beside it (§3.5): containment is the one thing a
+   * handshake retry may not soften.
+   */
+  private async restart(): Promise<void> {
+    const previous = this.tree
+    previous.listening = false
+    try {
+      previous.connection.close(new Error("vibe-acp was replaced after refusing the handshake"))
+    } catch {
+      // Already closed.
+    }
+    const teardown = await stop(previous.child)
+    if (!teardown.confirmed) {
+      throw new Error(
+        sanitize(
+          "vibe-acp: the child that refused the elicitation capability could not be confirmed gone " +
+            `(${teardown.note ?? "the teardown reported no confirmation"}), so no replacement is started beside it.`,
+          600,
+        ),
+      )
+    }
+    this.connect()
+  }
+
+  /**
+   * Chooses whether this child's handshake advertises `elicitation.form`, and
+   * answers whether it did. False after a runtime refused the capability: that
+   * session has no native question tool, so its host `question` stays bridged.
+   */
+  advertiseElicitation(on: boolean): void {
+    this.elicitation = on
+    // Offering the capability is what a runtime can refuse, and the fallback is for a
+    // refusal: a client that never put it in a handshake has no refund to ask for.
+    if (on) this.offered = true
+  }
+
+  /** Whether this child's `initialize` advertised `elicitation.form` (§4.7). */
+  elicitationOn(): boolean {
+    return this.elicitation
   }
 
   /** What this child advertises; `initialize` must have run first. */
@@ -283,6 +471,62 @@ export class AcpClient {
    */
   async loadSession(sessionId: string, cwd: string, mcpServers: readonly McpServerEntry[] = []): Promise<SessionResponse> {
     return this.request("session/load", { sessionId, cwd, mcpServers })
+  }
+
+  /**
+   * `session/fork` (ACP's unstable fork method, served by Vibe 3.2.0). The
+   * optional message id is Vibe's own journal id for the user message to fork
+   * through; omitting it copies the whole session.
+   *
+   * The boundary has to travel in `_meta`: ACP's `ForkSessionRequest` declares
+   * only `sessionId`, `cwd`, the roots and the MCP servers, and Vibe's router
+   * calls the handler with the model's own fields plus `field_meta` — an
+   * unknown top-level `messageId` is dropped before `fork_session` can read it.
+   * Vibe's `ForkSessionParams` does accept `messageId`, so the reserved
+   * `_meta` bag is the one path that reaches `**kwargs` (acp/router.py
+   * `_make_func`; vibe/acp/agent.py `ForkSessionParams`). Keep the top-level
+   * field too for a runtime whose ACP schema starts carrying it.
+   *
+   * The fork is created and attached on this connection, so a caller that hands
+   * it to another child releases it here with `closeSession` first.
+   */
+  async forkSession(
+    sessionId: string,
+    cwd: string,
+    messageId?: string,
+    mcpServers: readonly McpServerEntry[] = [],
+  ): Promise<SessionResponse> {
+    if (messageId === undefined) return this.request("session/fork", { sessionId, cwd, mcpServers })
+    return this.request("session/fork", {
+      sessionId,
+      cwd,
+      messageId,
+      _meta: { messageId },
+      mcpServers,
+    })
+  }
+
+  /**
+   * Vibe's `rewind/to` extension: drop `messageId` and everything after it in
+   * place, returning the removed user message. The wire name carries ACP's
+   * extension prefix; Vibe's router strips it before matching `rewind/to`
+   * (acp/router.py:174-178; vibe/acp/agent.py:1399-1400,1692-1718).
+   * `restoreFiles` is false because OpenCode owns the workspace snapshot and
+   * restores it itself; doing both would apply two different checkpoints to one
+   * tree (vibe/acp/agent.py:1709 reads it, and restores nothing when it is false).
+   */
+  async rewindTo(sessionId: string, messageId: string, restoreFiles = false): Promise<RewindResponse> {
+    return this.request("_rewind/to", { sessionId, messageId, restoreFiles })
+  }
+
+  /**
+   * Releases a session from this child without deleting its journal. A forked
+   * session belongs to the parent's connection until it is closed; the child
+   * session's own `vibe-acp` then loads it by id. Vibe reports "Session is
+   * already open" if that release is skipped.
+   */
+  async closeSession(sessionId: string): Promise<void> {
+    await this.request("session/close", { sessionId })
   }
 
   async setConfigOption(sessionId: string, configId: string, value: string): Promise<SetConfigResponse> {
@@ -309,7 +553,7 @@ export class AcpClient {
   async cancel(sessionId: string): Promise<void> {
     if (!sessionId) return
     try {
-      await this.connection.agent.notify("session/cancel", { sessionId })
+      await this.tree.connection.agent.notify("session/cancel", { sessionId })
     } catch {
       // A cancelled turn is already being torn down; a failed notice changes
       // nothing about the teardown that follows.
@@ -323,7 +567,7 @@ export class AcpClient {
    * this is exactly `1` (ARCHITECTURE §3.5).
    */
   members(): number | undefined {
-    return this.job?.active()
+    return this.tree.job?.active()
   }
 
   /**
@@ -332,11 +576,11 @@ export class AcpClient {
    * respawns and `session/load`s.
    */
   terminate(): void {
-    if (this.job) {
-      this.job.terminate()
+    if (this.tree.job) {
+      this.tree.job.terminate()
       return
     }
-    const pid = this.child.pid
+    const pid = this.tree.child.pid
     if (pid === undefined) return
     try {
       process.kill(-pid, "SIGKILL")
@@ -348,16 +592,16 @@ export class AcpClient {
   /** Closes the connection and the child's whole tree. Bounded by `stop`. */
   async close(): Promise<Teardown> {
     try {
-      this.connection.close()
+      this.tree.connection.close()
     } catch {
       // Already closed.
     }
-    return stop(this.child)
+    return stop(this.tree.child)
   }
 
   private async request<Response = unknown, Params = unknown>(method: string, params: Params): Promise<Response> {
     try {
-      return await this.connection.agent.request<Response, Params>(method, params)
+      return await this.tree.connection.agent.request<Response, Params>(method, params)
     } catch (error) {
       throw translate(method, error, this.stderr())
     }
@@ -381,6 +625,13 @@ export interface SessionResponse {
   readonly configOptions?: ReadonlyArray<ConfigOption> | null
   /** ACP's extension bag, unvalidated: `workspaceTrust` is what makes it speak (§3.2). */
   readonly _meta?: unknown
+}
+
+/** `rewind/to`'s answer: the user message it removed and the files it restored. */
+export interface RewindResponse {
+  readonly messageContent?: string
+  readonly restoreErrors?: ReadonlyArray<string>
+  readonly restoredPaths?: ReadonlyArray<string>
 }
 
 /**

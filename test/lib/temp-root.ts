@@ -4,6 +4,10 @@
 // every `tmpdir()` call there is — the harness's, each fixture's, the fake agent's and
 // the bridge's — without a line of per-test code.
 //
+// `XDG_DATA_HOME` is redirected with it, because the plugin's own log file lives in
+// OpenCode's data directory (ARCHITECTURE §3.11): an activation in a test writes one line per
+// notice, and without this a run would append to the log directory of whoever started it.
+//
 // The removal at the end is a detached janitor (`./temp-root-janitor.ts`): under
 // `bun test` Bun runs no `process.on("exit")` listener (verified) and a preload's
 // top-level `afterAll` fires on registration, so nothing in this process can remove the
@@ -64,6 +68,9 @@ function install(): void {
   process.env.TMPDIR = root
   process.env.TEMP = root
   process.env.TMP = root
+  // The plugin's log directory is `<XDG_DATA_HOME>/opencode/log`, so an activation in a test
+  // appends under this root rather than to the log directory of the machine running the suite.
+  process.env.XDG_DATA_HOME = root
   scope.vibeAgentTestTempRoot = root
 }
 

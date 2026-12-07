@@ -21,7 +21,13 @@ export const SCRATCH_PARENT = "opencode-vibe-agent"
 /** How old an abandoned scratch directory is before a sweep may remove it. */
 export const SCRATCH_TTL_MS = 30 * 60 * 1000
 
-/** At most this many abandoned directories are swept in one activation. */
+/**
+ * At most this many abandoned directories are swept in one activation.
+ *
+ * One budget, not one per directory: 0.1.1's leftovers and the managed parent's are both
+ * this plugin's, so an activation that finds a pile of one must not spend the whole host's
+ * loop on it and then start on the other.
+ */
 export const SWEEP_LIMIT = 200
 
 /** The name 0.1.1 gave a discovery directory, used when the parent is refused. */
@@ -85,15 +91,28 @@ export interface Scratch {
  * says why, and the directory is a fresh `vibe-agent-discovery-*` beside it — exactly
  * what 0.1.1 created, so an unusable parent never costs a catalogue.
  *
+ * 0.1.1's own directories are the other site: they sit in the temp root rather than under
+ * the parent, so they are swept first and whatever the verdict is. A host that crashed
+ * mid-refresh leaves one behind, and a plugin that only swept what it can use would never
+ * reach it.
+ *
  * `discard` is injectable so a removal that throws can be exercised, exactly as
  * `DiscoverInput.discard` injects the real one.
  */
 export function createScratch(temp = tmpdir(), discard: (path: string) => void = oneTry): Scratch {
   const parent = join(temp, SCRATCH_PARENT)
   const verdict = usable(parent)
-  if (!verdict.ok) return { dir: legacy(temp), note: verdict.note }
+  const budget: Budget = { left: SWEEP_LIMIT }
+  const stray = sweep(legacySite(temp), discard, budget)
   const notes: string[] = []
-  const swept = sweep(parent, discard)
+  if (stray !== undefined) notes.push(stray)
+  if (!verdict.ok) {
+    // The parent's own note leads, because it explains why this activation is using 0.1.1's
+    // directory at all.
+    notes.unshift(verdict.note)
+    return { dir: legacy(temp), note: notes.join(" ") }
+  }
+  const swept = sweep(parentSite(parent), discard, budget)
   if (swept !== undefined) notes.push(swept)
   let dir: string | undefined
   let failure: unknown
@@ -161,44 +180,88 @@ function refuse(parent: string, why: string): Verdict {
   return { ok: false, note: `vibe-agent: the discovery scratch parent ${parent} is ${why}, so it is neither used nor swept.` }
 }
 
+/** One directory this plugin sweeps, and the words a note names it with. */
+interface SweepSite {
+  /** The directory whose entries are judged. */
+  readonly root: string
+  /** The names there that are this plugin's, so nothing else is ever a candidate. */
+  readonly owns: (name: string) => boolean
+  /** What a report calls the directory, opening the sentence about reading it. */
+  readonly site: string
+  /** What a report calls one leftover, opening the sentence about removing it. */
+  readonly leftover: string
+}
+
+/** What one activation may still sweep. Both sites draw on it (§3.7). */
+interface Budget {
+  left: number
+}
+
+/** What a note calls one of 0.1.1's directories. */
+const LEGACY_LEFTOVER = "an abandoned 0.1.1 discovery directory"
+
+/** What a note calls one of the managed parent's. */
+const DISCOVERY_LEFTOVER = "an abandoned discovery scratch directory"
+
+/** 0.1.1's site: directories named with its own prefix, straight in the temp root. */
+function legacySite(temp: string): SweepSite {
+  return {
+    root: temp,
+    owns: (name) => name.startsWith(LEGACY_SCRATCH),
+    site: "the temp directory",
+    leftover: LEGACY_LEFTOVER,
+  }
+}
+
+/** The managed parent's site: everything under it was created by this plugin. */
+function parentSite(parent: string): SweepSite {
+  return {
+    root: parent,
+    owns: (name) => name.startsWith("discovery-"),
+    site: "the discovery scratch parent",
+    leftover: DISCOVERY_LEFTOVER,
+  }
+}
+
 /**
- * Removes the `discovery-*` directories an earlier host abandoned.
+ * Removes the entries of this plugin's an earlier host abandoned.
  *
  * One `lstat` per candidate to prove it is a plain directory — a link planted inside the
- * parent is skipped, not entered — one removal attempt, and at most `SWEEP_LIMIT` of them
- * per activation. Nothing here sleeps or retries: it runs on the host's own loop, so a
- * locked directory is left with a note for the next activation instead.
+ * directory is skipped, not entered — one removal attempt, and at most what is left of
+ * `budget`. Nothing here sleeps or retries: it runs on the host's own loop, so a locked
+ * directory is left with a note for the next activation instead.
  */
-function sweep(parent: string, discard: (path: string) => void): string | undefined {
+function sweep(site: SweepSite, discard: (path: string) => void, budget: Budget): string | undefined {
   let names: string[]
   try {
-    names = readdirSync(parent)
+    names = readdirSync(site.root)
   } catch (error) {
-    return `vibe-agent: the discovery scratch parent could not be read (${message(error)}), so nothing was swept.`
+    return `vibe-agent: ${site.site} could not be read (${message(error)}), so nothing was swept.`
   }
   const horizon = Date.now() - SCRATCH_TTL_MS
-  let removed = 0
   let note: string | undefined
   for (const name of names) {
-    if (removed >= SWEEP_LIMIT) break
-    // The parent may hold anything; only this plugin's own names are candidates.
-    if (!name.startsWith("discovery-")) continue
-    const path = join(parent, name)
+    if (budget.left <= 0) break
+    // The directory may hold anything; only this plugin's own names are candidates.
+    if (!site.owns(name)) continue
+    const path = join(site.root, name)
     try {
       const entry = lstatSync(path)
       if (entry.isSymbolicLink() || !entry.isDirectory()) continue
       if (entry.mtimeMs > horizon) continue
+      // On a shared `/tmp` the name is claimable by anyone: another account's directory is
+      // not this plugin's to remove, and the sticky bit would refuse it anyway.
+      const uid = process.getuid?.()
+      if (uid !== undefined && entry.uid !== uid) continue
     } catch {
       // Gone already, or unreadable: not this activation's removal.
       continue
     }
     try {
       discard(path)
-      removed += 1
+      budget.left -= 1
     } catch (error) {
-      note ??=
-        `vibe-agent: an abandoned discovery scratch directory could not be removed (${message(error)}), ` +
-        "so it is left in place."
+      note ??= `vibe-agent: ${site.leftover} could not be removed (${message(error)}), so it is left in place.`
     }
   }
   return note

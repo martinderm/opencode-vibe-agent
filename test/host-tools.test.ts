@@ -784,6 +784,28 @@ describe("a parked bridged call", () => {
     await h.dispose()
   })
 
+  test("a revert while a bridged call is parked leaves the park to finish", async () => {
+    // The running turn still holds the session queue, so a revert cannot cut the
+    // journal under the parked call: the result must arrive, and the revert is
+    // deferred to the next ordinary turn.
+    const { h, turn1, toolCallId } = await parkedTurn()
+    h.sessions.observeContext("session-1", [
+      { id: "m1", role: "user", content: [{ type: "text", text: "delegate this" }] },
+    ])
+    await h.sessions.reverted({ sessionID: "session-1", to: "m1" })
+    expect(h.entries("recv").filter((entry) => entry.method === "_rewind/to")).toHaveLength(0)
+
+    const turn2 = await h.settle({
+      prompt: continuation("delegate this", toolCallId, { type: "text", value: "child done" }),
+    })
+    await turn1.done
+    expect(text(turn2.parts)).toContain("delegated")
+    expect(h.events.some((entry) => entry.event === "park.resolved")).toBe(true)
+    expect(h.prompts()).toHaveLength(1)
+    expect(h.entries("recv").filter((entry) => entry.method === "_rewind/to")).toHaveLength(0)
+    await h.dispose()
+  })
+
   test("a call that passed its ask is refused once a steer has closed the turn", async () => {
     // The steer lands between the admitted ask and the `tools/call` that would park it, so
     // the turn is already closing when the call arrives: injecting it would end a stream

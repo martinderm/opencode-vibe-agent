@@ -113,6 +113,62 @@ export function locate(options: LocateOptions = {}): string | undefined {
   return fromPath(env, platform) ?? fromUv(home, env, platform)
 }
 
+/** Where a path this plugin was handed came from: its own option, or the environment. */
+type ConfiguredSource = "binary" | "VIBE_ACP_PATH"
+
+/** Why a configured path is not usable, as the refusal names it. */
+type UnusableReason = "relative" | "missing" | "not a file" | "unresolvable"
+
+/** The words each refusal is reported in. */
+const UNUSABLE_BECAUSE: Readonly<Record<UnusableReason, string>> = {
+  relative: "is not an absolute path",
+  missing: "does not exist",
+  "not a file": "is not a file",
+  unresolvable: "cannot be resolved",
+}
+
+/** A candidate this plugin refused, with the setting that named it. */
+interface Unusable {
+  readonly source: ConfiguredSource
+  readonly path: string
+  readonly reason: UnusableReason
+}
+
+/** Why `canonicalPath` refused a path. It is only asked once it has. */
+function refusal(path: string): UnusableReason {
+  if (!isAbsolute(path)) return "relative"
+  try {
+    return statSync(path).isFile() ? "unresolvable" : "not a file"
+  } catch (error) {
+    // SAFETY: `statSync` reports its own failures as errno exceptions, so `code` is there.
+    const code = (error as NodeJS.ErrnoException).code
+    return code === "ENOENT" || code === "ENOTDIR" ? "missing" : "unresolvable"
+  }
+}
+
+/**
+ * The configured candidate `locate` refused, when the refusal is the operator's own path:
+ * a missing executable, a directory, a relative path, or one the filesystem will not
+ * resolve. The decision stays `canonicalPath`'s, so the two can never disagree; this only
+ * explains it, because a typo in `binary` used to read as a machine with no runtime at all
+ * (README "Setup").
+ */
+function unusable(options: LocateOptions = {}): Unusable | undefined {
+  const env = options.env ?? process.env
+  const candidates: ReadonlyArray<{ readonly source: ConfiguredSource; readonly path: string | undefined }> = [
+    { source: "binary", path: options.binary },
+    { source: "VIBE_ACP_PATH", path: env.VIBE_ACP_PATH },
+  ]
+  for (const candidate of candidates) {
+    // The first setting that names anything is the one `locate` answered with: an
+    // explicit option never falls back to the variable behind it.
+    if (candidate.path === undefined || candidate.path.length === 0) continue
+    if (canonicalPath(candidate.path) !== undefined) return undefined
+    return { source: candidate.source, path: candidate.path, reason: refusal(candidate.path) }
+  }
+  return undefined
+}
+
 /**
  * Find a JavaScript runtime that can run the private host-tool bridge script
  * (`bridge.mjs`): `node` on PATH, canonicalised exactly like `vibe-acp`. The
@@ -207,6 +263,24 @@ export type RuntimeFailure = {
 export type RuntimeResolution = { readonly runtime: Runtime; readonly error?: undefined } | RuntimeFailure
 
 /**
+ * The refusal a configured path earns. Naming the path and the setting that carried it is
+ * the point: an operator who mistyped `binary` has to see what this plugin tried, and what
+ * each setting means for the search that follows it.
+ */
+function unusableError(candidate: Unusable): string {
+  const from = candidate.source === "binary" ? "the plugin option `binary`" : "the `VIBE_ACP_PATH` variable"
+  const next =
+    candidate.source === "binary"
+      ? "Correct that path, or remove the option so `VIBE_ACP_PATH`, `PATH` and uv's install directory are searched."
+      : "Correct that path, or unset the variable so `PATH` and uv's install directory are searched."
+  return (
+    `vibe-agent: no \`vibe-acp\` runtime is usable: the path \`${candidate.path}\` from ${from} ` +
+    `${UNUSABLE_BECAUSE[candidate.reason]}, so no model can be served. ${next} Install the official runtime ` +
+    "and sign in: `uv tool install mistral-vibe`, then `vibe --setup`. This plugin never downloads it."
+  )
+}
+
+/**
  * The runtime this activation runs on, or the message that names the fix. A failure is
  * never thrown (D8): activation registers a placeholder model from it and a request to
  * that model streams the message, which is the only surface both the TUI and the GUI
@@ -222,12 +296,15 @@ export async function resolveRuntime(
 ): Promise<RuntimeResolution> {
   const binary = locate(options)
   if (binary === undefined) {
+    const configured = unusable(options)
     return {
       reason: "missing",
       error:
-        "vibe-agent: no `vibe-acp` runtime was found, so no model can be served. Install the official runtime and " +
-        "sign in: `uv tool install mistral-vibe`, then `vibe --setup`. Set the plugin option `binary` (or " +
-        "VIBE_ACP_PATH) to use an install somewhere else, then restart OpenCode. This plugin never downloads it.",
+        configured === undefined
+          ? "vibe-agent: no `vibe-acp` runtime was found, so no model can be served. Install the official runtime and " +
+            "sign in: `uv tool install mistral-vibe`, then `vibe --setup`. Set the plugin option `binary` (or " +
+            "VIBE_ACP_PATH) to use an install somewhere else, then restart OpenCode. This plugin never downloads it."
+          : unusableError(configured),
     }
   }
   const version = await vibeVersion(binary, options.run ?? defaultProbe(options.probeTimeoutMs ?? PROBE_TIMEOUT_MS))

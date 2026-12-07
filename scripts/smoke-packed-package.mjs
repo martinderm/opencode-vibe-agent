@@ -48,10 +48,15 @@ function run(command, args, cwd) {
 
 const probe = `
 const resolved = import.meta.resolve("opencode-vibe-agent");
+// The desktop app resolves the window entry by subpath and accepts only CommonJS, so an exports
+// entry that does not resolve, or one pointing at the TypeScript source, is a surface that never
+// runs. Nothing else in the release checks that.
+const gui = import.meta.resolve("opencode-vibe-agent/gui-experimental");
+if (!gui.endsWith("gui-experimental.cjs")) throw new Error("the gui entry resolved to " + gui);
 const module = await import("opencode-vibe-agent");
 const plugin = module.default;
 if (!plugin || typeof plugin !== "object") throw new Error("the package has no default export object");
-if (plugin.id !== "opencode.vibe-agent") throw new Error("plugin id is " + plugin.id);
+if (plugin.id !== "opencode-vibe-agent") throw new Error("plugin id is " + plugin.id);
 if (typeof plugin.effect !== "function" && typeof plugin.setup !== "function") {
   throw new Error("the plugin definition has neither an effect nor a setup function");
 }
@@ -83,6 +88,7 @@ try {
     "NOTICE",
     "src/plugin.ts",
     "src/runtime/job.ts",
+    "src/gui-experimental.cjs",
   ];
   for (const file of required) {
     const info = await stat(path.join(installed, file));

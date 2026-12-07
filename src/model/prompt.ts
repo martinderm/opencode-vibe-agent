@@ -274,6 +274,20 @@ export function transcript(
   }
 }
 
+/** The content of one request message: its parts, or the text a host may send instead. */
+export type RequestContent = string | ReadonlyArray<{ readonly type?: string; readonly text?: string }>
+
+/**
+ * One user message rendered exactly as `transcript` renders it, from the shape a
+ * request carries rather than the shape the host stores. The context hook reports
+ * the request's own messages, and this is the one render the two sides share: a
+ * message that renders empty carries no user text and is not a branch anchor (§3.4).
+ */
+export function renderRequestUser(content: RequestContent): string | undefined {
+  const lines = textOf(content)
+  return lines.length === 0 ? undefined : block("user", lines)
+}
+
 /**
  * The names Vibe runs a prompt's opening command for, lowercased the way it lowercases
  * them (`.upstream/mistral-vibe/vibe/acp/commands/controller.py:127`). Only the four this
@@ -332,6 +346,143 @@ export function commandPrompt(users: ReadonlyArray<string>): string | undefined 
  */
 export function followUp(users: ReadonlyArray<string>): string {
   return commandPrompt(users) ?? users.join("\n")
+}
+
+/**
+ * One stored history message, in the shapes `ctx.session.context` reports
+ * (`SessionMessage.User`, `SessionMessage.Assistant`): a user message keeps its text,
+ * file and skill attachments as fields, an assistant message its parts as `content`
+ * (§3.4). A host that stores another kind keeps it in a field this render does not read,
+ * and it carries nothing.
+ */
+export interface BranchHistoryMessage {
+  /**
+   * `user`, `assistant`, or one of the kinds the host turns into a plain user message —
+   * `synthetic` for text it injected, `skill` for a body it loaded.
+   */
+  readonly type: string
+  /** A user message's own text, which is what the prompt renders for it. */
+  readonly text?: string
+  /** A user message's attachments, of which the render keeps only the media type. */
+  readonly files?: ReadonlyArray<StoredAttachment>
+  /** A user message's skill bodies, which the host sends ahead of its text. */
+  readonly skills?: ReadonlyArray<StoredSkill>
+  /** An assistant message's text, reasoning and tool parts. */
+  readonly content?: unknown
+}
+
+/** One attachment of a stored user message; only its media type reaches the render. */
+interface StoredAttachment {
+  readonly mime?: string
+}
+
+/** One skill body a user message carried; the host sends a body only when it has one. */
+interface StoredSkill {
+  readonly text?: string
+}
+
+/** One part of a stored assistant message, as `SessionMessage.AssistantContent` models it. */
+interface StoredPart {
+  readonly type?: string
+  readonly id?: string
+  readonly name?: string
+  readonly state?: StoredToolState
+}
+
+/** What one stored tool call was given, and the result it settled to. */
+interface StoredToolState {
+  readonly status?: string
+  readonly input?: unknown
+  readonly content?: unknown
+  readonly error?: unknown
+}
+
+/**
+ * The lines of one stored assistant message, rendered as `transcript` renders the same
+ * turn: its text, then every tool call with the input and settled result the other
+ * provider produced. A reasoning part stays out — it is the model's own, not history the
+ * next model reads.
+ */
+function assistantHistoryLines(content: BranchHistoryMessage["content"]): string[] {
+  if (!Array.isArray(content)) return textOf(content)
+  const lines: string[] = []
+  // SAFETY: the context read reports the parts `SessionMessage.Assistant` stores, and a
+  // part this render does not know carries nothing rather than raising.
+  for (const part of content as ReadonlyArray<StoredPart>) {
+    if (part.type !== "tool") {
+      lines.push(...textOf([part]))
+      continue
+    }
+    const id = String(part.id ?? "")
+    const name = String(part.name ?? "")
+    lines.push(`<tool-call id="${id}" name="${name}">`, json(part.state?.input ?? {}), "</tool-call>")
+    // Only a settled round is history: a call still running has no result to carry.
+    const status = part.state?.status
+    if (status === "completed" || status === "error") {
+      const body = status === "completed" ? (part.state?.content ?? {}) : (part.state?.error ?? {})
+      lines.push(`<tool-result id="${id}" name="${name}">`, json(body), "</tool-result>")
+    }
+  }
+  return lines
+}
+
+/**
+ * The lines of one stored user message, in the order and the shape `transcript` renders
+ * for the same message in the request prompt: the skill bodies it carried, then its text,
+ * then a label per attachment. An empty text carries nothing of its own, so a message
+ * that is only an attachment is its label, and a body the host did not keep sends nothing
+ * — the host leaves a missing one out too.
+ */
+function userHistoryLines(message: BranchHistoryMessage): string[] {
+  const lines: string[] = []
+  for (const skill of message.skills ?? []) {
+    if (skill.text !== undefined) lines.push(skill.text)
+  }
+  if (message.text !== undefined && message.text.length > 0) lines.push(message.text)
+  for (const file of message.files ?? []) lines.push(`[attachment: ${file.mime ?? "unknown"}]`)
+  return lines
+}
+
+/**
+ * One stored user message rendered exactly as `transcript` renders it. The context read
+ * returns OpenCode's own stored messages, whose shapes differ from the provider prompt,
+ * so this is the one render both sides share: the catch-up's boundary compares them.
+ */
+export function renderUser(message: BranchHistoryMessage): string | undefined {
+  const lines = userHistoryLines(message)
+  return lines.length === 0 ? undefined : block("user", lines)
+}
+
+/**
+ * Whether the host sends this stored message as a plain user message, which is what the
+ * boundary compares and what a catch-up carries. `synthetic` and `skill` carry their text
+ * in the same field, so they render as the same block; the kinds the host composes into a
+ * message of its own — a shell result, a location switch, a compaction checkpoint — carry
+ * nothing here, and a history holding one does not line up.
+ */
+export function storedUser(message: BranchHistoryMessage): boolean {
+  return message.type === "user" || message.type === "synthetic" || message.type === "skill"
+}
+
+/**
+ * Renders the turns another provider produced for the existing Vibe session, so a
+ * catch-up prompt carries their text, tool calls and results before the user's next
+ * message (§3.4). The blocks are the ones `transcript` uses; the result is prompt text,
+ * not a seed, so it carries no transcript wrapper and no system block.
+ */
+export function renderBranchHistory(messages: ReadonlyArray<BranchHistoryMessage>): string {
+  const blocks: string[] = []
+  for (const message of messages) {
+    if (storedUser(message)) {
+      const rendered = renderUser(message)
+      if (rendered !== undefined) blocks.push(rendered)
+      continue
+    }
+    if (message.type !== "assistant") continue
+    const lines = assistantHistoryLines(message.content)
+    if (lines.length > 0) blocks.push(block("assistant", lines))
+  }
+  return blocks.join("\n\n")
 }
 
 /**

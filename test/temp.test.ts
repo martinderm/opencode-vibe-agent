@@ -188,6 +188,66 @@ describe("a scratch parent that is not provably ours", () => {
   })
 })
 
+describe("sweeping 0.1.1's own discovery directory", () => {
+  test("an entry in the temp root older than the horizon goes, and a fresh one stays", () => {
+    const temp = own()
+    try {
+      const stale = abandoned(join(temp, `${LEGACY_SCRATCH}stale`))
+      const fresh = join(temp, `${LEGACY_SCRATCH}fresh`)
+      mkdirSync(fresh)
+      // 0.1.1 left directories there; a file with the same prefix is somebody else's and a
+      // sweep that removed it would be removing something it cannot prove it created.
+      const past = new Date(Date.now() - SCRATCH_TTL_MS - 60_000)
+      const file = join(temp, `${LEGACY_SCRATCH}file`)
+      writeFileSync(file, "not a directory", "utf8")
+      utimesSync(file, past, past)
+
+      const scratch = createScratch(temp)
+
+      expect(existsSync(stale)).toBe(false)
+      expect(existsSync(fresh)).toBe(true)
+      expect(statSync(file).isFile()).toBe(true)
+      expect(scratch.note).toBeUndefined()
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+
+  test("it is swept even when the managed parent is refused", () => {
+    // 0.1.1's directory is created in the temp root itself, which is why a parent that
+    // cannot be used is no reason to keep one there for good.
+    const temp = own()
+    try {
+      const stale = abandoned(join(temp, `${LEGACY_SCRATCH}stale`))
+      writeFileSync(join(temp, SCRATCH_PARENT), "not a directory", "utf8")
+
+      const scratch = createScratch(temp)
+
+      expect(existsSync(stale)).toBe(false)
+      expect(scratch.note).toContain("not a directory")
+      expect(basename(scratch.dir)).toStartWith(LEGACY_SCRATCH)
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+
+  test("the budget is one activation's, shared with the parent's own sweep", () => {
+    const temp = own()
+    try {
+      for (let index = 0; index < SWEEP_LIMIT + 3; index += 1) abandoned(join(temp, `${LEGACY_SCRATCH}${index}`))
+
+      createScratch(temp)
+
+      // The rest waits for the next activation rather than stalling the host's loop over
+      // an unbounded pile.
+      const remaining = readdirSync(temp).filter((name) => name.startsWith(LEGACY_SCRATCH)).length
+      expect(remaining).toBe(3)
+    } finally {
+      rmSync(temp, { recursive: true, force: true })
+    }
+  })
+})
+
 describe("sweeping an abandoned scratch directory", () => {
   test("an entry older than the horizon goes and a fresh one stays", () => {
     const temp = own()

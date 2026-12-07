@@ -588,13 +588,14 @@ describe("A10 cleanup", () => {
     expect(h.entries("start")).toHaveLength(2)
     const created = h.entries("recv").filter((entry) => entry.method === "session/new")
     expect(created).toHaveLength(2)
-    // Each session read the account answer for the model it actually selected.
+    // Each session read the account answer for the model it actually selected: once for the
+    // gate, and once after the turn that spent the allowance (§5).
     const checked = h
       .entries("recv")
       .filter((entry) => entry.method === "_account/read")
       .map((entry) => entry.model)
       .sort()
-    expect(checked).toEqual(["one", "two"])
+    expect(checked).toEqual(["one", "one", "two", "two"])
     await h.dispose()
   })
 })

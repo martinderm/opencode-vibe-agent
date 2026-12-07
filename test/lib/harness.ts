@@ -17,11 +17,13 @@ import { Effect } from "effect"
 import {
   Sessions,
   type DirectorySource,
+  type HistorySource,
   type PermissionWatch,
   type RunInput,
   type SessionStore,
 } from "../../src/acp/sessions.ts"
 import type { Assert, AssertRequest } from "../../src/acp/permission.ts"
+import type { FormBridge, FormSource } from "../../src/acp/forms.ts"
 import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
@@ -176,6 +178,8 @@ export interface HarnessOptions {
   readonly contain?: SpawnSeam["contain"]
   /** The session directory OpenCode reports; defaults to the harness cwd. */
   readonly directory?: DirectorySource
+  /** The visible history OpenCode reports; defaults to none, as a first turn's would be. */
+  readonly history?: HistorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
   /**
@@ -190,7 +194,39 @@ export interface HarnessOptions {
   readonly bridgeName?: string
   /** The host's pending-permission surface, for the unattended-ask path. */
   readonly permissionWatch?: PermissionWatch
+  /**
+   * OpenCode's form surface; absent leaves elicitation off and `question` bridged. A
+   * bridge is wrapped into a source that answers with it; a source is used as given,
+   * for the tests that care when it is asked.
+   */
+  readonly forms?: FormBridge | FormSource
+  /** How long a question waits; tests set a short bound where they need one. */
+  readonly elicitationTimeoutMs?: number
+  /** What this part reports through `notify`, as the plugin's one sender would receive it. */
+  readonly notify?: NotifySink
+  /**
+   * `allowPayg` from `vibe-agent.json` (ARCHITECTURE §5): `false` refuses a turn while the
+   * account's allowance is spent. Absent follows the account, as an operator who never wrote
+   * the key does.
+   */
+  readonly allowPayg?: boolean
+  /**
+   * How long a session may sit idle before its child is retired (ARCHITECTURE §3.1), in
+   * milliseconds as the setting resolves to. Absent or `0` never retires, so a case that
+   * does not say otherwise keeps its child for the whole case.
+   */
+  readonly idleTimeoutMs?: number
 }
+
+/** One refusal a session reported: the level, the sentence, and any line override. */
+export interface Notified {
+  readonly level: "warning" | "error"
+  readonly message: string
+  readonly options?: { readonly line?: string }
+}
+
+/** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
+export type NotifySink = (level: "warning" | "error", message: string, options?: { readonly line?: string }) => void
 
 export interface Harness {
   readonly dir: string
@@ -200,6 +236,8 @@ export interface Harness {
   readonly assertions: Assertion[]
   /** Session decisions, as the plugin's diagnostic sink would record them. */
   readonly events: Array<{ event: string; data?: Record<string, unknown> }>
+  /** What a case's `notify` sink was handed, in order. Empty unless the case gave one. */
+  readonly notified: Notified[]
   log(): LogEntry[]
   entries(event: string): LogEntry[]
   /** The ACP prompt text of every `session/prompt` the fake received. */
@@ -244,7 +282,7 @@ export interface LiveTurn {
 export class MemoryPermissionWatch implements PermissionWatch {
   readonly replies: Array<{ sessionID: string; requestID: string; decision: string; message?: string }> = []
   async reply(sessionID: string, requestID: string, decision: "reject", message?: string): Promise<void> {
-    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? {} : { message }) })
+    this.replies.push({ sessionID, requestID, decision, ...(message === undefined ? undefined : { message }) })
   }
 }
 
@@ -259,6 +297,9 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
   const storage = options.storage ?? new MemoryStorage()
   const assertions: Assertion[] = []
   const events: Array<{ event: string; data?: Record<string, unknown> }> = []
+  // Every refusal this part reports, in the shape the plugin's notifier is handed: the level,
+  // the sentence a surface shows, and the line override when there is one.
+  const notified: Notified[] = []
   // The user's own environment, plus the one variable the scrub must drop.
   const env: NodeJS.ProcessEnv = options.env ?? {
     ...process.env,
@@ -276,18 +317,29 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     store: storage,
     assert: options.assert ?? allowing(assertions),
     directory: options.directory ?? (async () => cwd),
-    ...(options.cancelSettleMs === undefined ? {} : { cancelSettleMs: options.cancelSettleMs }),
-    ...(hostTools === undefined ? {} : { hostTools }),
+    history: options.history ?? (async () => []),
+    ...(options.cancelSettleMs === undefined ? undefined : { cancelSettleMs: options.cancelSettleMs }),
+    ...(hostTools === undefined ? undefined : { hostTools }),
     ...(hostTools === undefined
       ? {}
       : {
           bridge: {
             binary: options.bridgeBinary ?? process.execPath,
             script: BRIDGE_SCRIPT,
-            ...(options.bridgeName === undefined ? {} : { name: options.bridgeName }),
+            ...(options.bridgeName === undefined ? undefined : { name: options.bridgeName }),
           },
         }),
-    ...(options.permissionWatch === undefined ? {} : { permissionWatch: options.permissionWatch }),
+    ...(options.permissionWatch === undefined ? undefined : { permissionWatch: options.permissionWatch }),
+    ...(options.forms === undefined ? undefined : { forms: formSourceOf(options.forms) }),
+    ...(options.elicitationTimeoutMs === undefined ? undefined : { elicitationTimeoutMs: options.elicitationTimeoutMs }),
+    ...(options.allowPayg === undefined ? undefined : { allowPayg: options.allowPayg }),
+    ...(options.idleTimeoutMs === undefined ? undefined : { idleTimeoutMs: options.idleTimeoutMs }),
+    notify: (level, message, overrides) => {
+      // One entry per refusal: the level and sentence a surface shows, and the line when it
+      // differs. Built in one statement, because the record is read-only by design.
+      notified.push(overrides === undefined ? { level, message } : { level, message, options: overrides })
+      options.notify?.(level, message, overrides)
+    },
     note: (event, data) => events.push(data === undefined ? { event } : { event, data }),
   })
 
@@ -315,6 +367,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     sessions,
     assertions,
     events,
+    notified,
     log,
     entries: (event) => log().filter((entry) => entry.ev === event),
     prompts: () =>
@@ -369,12 +422,12 @@ export async function settleTurn(
     kind: options.kind ?? "primary",
     agent: options.agent ?? "build",
     model: options.model ?? "test-model",
-    ...(options.thinking === undefined ? {} : { thinking: options.thinking }),
-    ...(options.mode === undefined ? {} : { mode: options.mode }),
+    ...(options.thinking === undefined ? undefined : { thinking: options.thinking }),
+    ...(options.mode === undefined ? undefined : { mode: options.mode }),
     prompt: options.prompt,
     tools: toolSpecs(options.tools ?? [...PASSED_TOOLS]),
     signal: options.signal ?? new AbortController().signal,
-    ...(options.wakes === undefined ? {} : { wakes: options.wakes }),
+    ...(options.wakes === undefined ? undefined : { wakes: options.wakes }),
     emit: (event: TurnEvent) => {
       for (const part of convert(event)) parts.push(part)
     },
@@ -444,4 +497,13 @@ export async function waitFor<T>(probe: () => T | undefined, timeoutMs = 10_000)
     if (Date.now() - start > timeoutMs) throw new Error("waitFor timed out")
     await new Promise((resolve) => setTimeout(resolve, 20))
   }
+}
+
+/** The source a test's form surface is handed to the sessions through. */
+function formSourceOf(forms: FormBridge | FormSource): FormSource {
+  // A single bridge answers like `formSource` does: a surface that stopped working is
+  // not handed out again, so the session that spawns after it keeps `question` bridged.
+  // `usable` is what a bridge has and a source function does not.
+  if ("usable" in forms) return async () => (forms.usable() ? { forms } : { disabled: "the form service is gone" })
+  return forms
 }

@@ -18,7 +18,7 @@
 import { randomUUID } from "node:crypto"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Cause, Effect, Exit, Stream, type Scope } from "effect"
+import { Cause, Effect, Exit, Schema, Stream, type Scope } from "effect"
 import {
   AGENT_HEADER,
   commandText,
@@ -46,13 +46,17 @@ import {
 import {
   Sessions,
   type DirectorySource,
+  type ForkBoundary,
+  type HistorySource,
   type SessionStore,
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
+import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { readLimits } from "./model/limits.ts"
 import { sanitize } from "./redact.ts"
+import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
 import {
   canonicalPath,
@@ -63,6 +67,9 @@ import {
   type RuntimeResolution,
 } from "./runtime/locate.ts"
 import { register, retire } from "./runtime/router.ts"
+import { NOTICE_EVENT, NOTICES_RPC, NoticeChannel, runtimePlaceholder } from "./notices.ts"
+import { Notifier } from "./notify.ts"
+import { idleTimeoutMs, readSettings, resolveOptions, settingsPath, settingsWarning } from "./settings.ts"
 
 const PROVIDER = Provider.ID.make(PROVIDER_ID)
 
@@ -89,53 +96,94 @@ const CATALOG_TTL_MS = 6 * 60 * 60 * 1000
  *
  * 5: the row names the runtime that discovered it, so another install's catalogue is
  * never served for this one.
+ * 8: the cost shapes are withdrawn — 6 carried a rate, 7 an output cap — so a row written
+ * under either is refused instead of served. The tag rises rather than return to 5, so a
+ * row a withdrawn build wrote never passes for this build's row.
  */
-const CATALOG_VERSION = 5
+const CATALOG_VERSION = 8
 
 export default Plugin.define({
   id: PLUGIN_ID,
   effect: (ctx) =>
     Effect.gen(function* () {
       const options = ctx.options as Record<string, unknown>
+      const env = process.env
+      // The plugin's own file (§3.12), read before any option is judged: it outranks the
+      // options for everything it sets, and `containment`/`allowPayg` come from nowhere
+      // else, because a cloned project's `opencode.json` can carry plugin options.
+      const settingsFile = settingsPath(env)
+      const file = readSettings(settingsFile)
+      // This process's own log file (§3.11). Every line below goes to stderr and to it, with
+      // the instant and the pid: the host does not record a plugin's stderr, so a line a
+      // report is read from has to be written where a report is read.
+      const log = new LogFile()
+      // Every warning this part raises goes through one notifier: one log line each, a
+      // repeat dropped, and a toast when this process has a surface for one. The server
+      // part has none itself (§3.10): what it accepts also goes to the notice log and, once
+      // the rpc below is registered, to the surfaces that are listening for it. The line is
+      // the log's, so stderr and the file cannot drift apart.
+      const notices = new NoticeChannel()
+      const notifier = new Notifier({ write: (line) => log.line(line), sink: (entry) => notices.accept(entry) })
+      // The channel itself is soft (§2.4): a host without an `rpc` group, or one whose domain
+      // refuses the definition, costs a surface that channel, never the activation that serves
+      // every turn. A warning raised before it is still logged, and still replays from `pending`.
+      yield* registerNotices(() => ctx.rpc, notices, notifier)
+      const ignored = settingsWarning(settingsFile, file)
+      if (ignored !== undefined) notifier.notify("warning", ignored)
+      const merged = resolveOptions({ pluginOptions: options, file, path: settingsFile })
+      for (const warning of merged.warnings) notifier.notify("warning", warning)
       // An option that cannot name a runtime is reported before anything is looked up: a
       // fallback to `VIBE_ACP_PATH` or `PATH` would run an install the operator did not
       // point at, and look like a working setup (§3.1, README "Options").
-      const refused = optionFailure(options)
+      const refused = optionFailure(merged.settings)
       // The `--version` probe runs inside Effect.promise: awaited, never blocking the
       // host's event loop while the runtime answers.
       const resolved: RuntimeResolution =
         refused === undefined
-          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(options.binary) }))
+          ? yield* Effect.promise(() => resolveRuntime({ binary: stringOption(merged.settings.binary) }))
           : refused
       // One line per activation, before anything else can fail: which runtime this
       // process runs on, or why there is none. A support report starts with this line.
-      console.error(
-        resolved.runtime === undefined
-          ? `[vibe-agent] runtime.placeholder ${resolved.error}`
-          : `[vibe-agent] runtime.resolved ${resolved.runtime.binary}` +
-              (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
-      )
+      // The resolved line is a note; the placeholder is the one a user has to act on, and it
+      // is the same sentence the TUI toasts, so the two surfaces cannot disagree (§3.10).
+      if (resolved.runtime === undefined) {
+        notifier.notify("error", runtimePlaceholder(resolved.error), {
+          line: `runtime.placeholder ${resolved.error}`,
+        })
+      } else {
+        notifier.notify(
+          "info",
+          `runtime.resolved ${resolved.runtime.binary}` +
+            (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
+        )
+      }
       // Soft on purpose (D8): a missing or too-old runtime is a model that explains the
       // fix, never a failed activation. Only a broken option fails activation.
       const binary = resolved.runtime?.binary
-      const args = argsOption(options.args)
-      const env = process.env
+      const args = argsOption(merged.settings.args)
       // The spare is on unless the option says otherwise; a value that is neither absent
       // nor a boolean fails activation here, before any child is started on its strength.
-      const raw = options.prestart
-      if (!isPrestart(raw)) throw new Error(PRESTART_REFUSAL)
+      const raw = merged.settings.prestart
+      if (!isPrestart(raw)) {
+        notifier.notify("error", PRESTART_REFUSAL)
+        throw new Error(PRESTART_REFUSAL)
+      }
       const prestart = raw ?? true
       // Windows containment (ARCHITECTURE §3.5): absent is the Job Object, and a child
       // that cannot be assigned to one is refused. `"taskkill"` is the explicit opt-in
       // to a job-less spawn, read and validated before any child is started on it. What
       // it gives up is a Windows guarantee, so only a Windows host is told about it;
       // POSIX ignores the option and keeps its process group.
-      const rawContainment = options.containment
-      if (!isContainment(rawContainment)) throw new Error(CONTAINMENT_REFUSAL)
+      const rawContainment = merged.settings.containment
+      if (!isContainment(rawContainment)) {
+        notifier.notify("error", CONTAINMENT_REFUSAL)
+        throw new Error(CONTAINMENT_REFUSAL)
+      }
       const containment = rawContainment ?? "job"
       if (containment === "taskkill" && process.platform === "win32") {
-        console.error(
-          "[vibe-agent] containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
+        notifier.notify(
+          "warning",
+          "containment.taskkill the Windows Job Object is skipped, so kill-on-close is not available " +
             "and a child orphaned by a host crash is not cleaned up",
         )
       }
@@ -150,8 +198,18 @@ export default Plugin.define({
       const directory: DirectorySource = (sessionID) =>
         Effect.runPromise(
           ctx.session
-            .get({ sessionID } as unknown as Parameters<typeof ctx.session.get>[0])
+            // SAFETY: the hook carries the session id the host registered; the brand on
+            // its type is not part of the value.
+            .get({ sessionID } as Parameters<typeof ctx.session.get>[0])
             .pipe(Effect.map((session) => sessionDirectory(session, sessionID))),
+        )
+      // The visible history, as the host projects it for a request. Lineage reads the
+      // assistant messages' producing provider from it (§3.4): a prompt's user keys
+      // cannot say that an answer or tool round came from another provider.
+      const history: HistorySource = (sessionID) =>
+        Effect.runPromise(
+          // SAFETY: the same registered session id, branded by the host's own type.
+          ctx.session.context({ sessionID } as Parameters<typeof ctx.session.context>[0]),
         )
       // This activation's identity. It is what the `model.request` hook writes, so
       // a cached language model resolves this runtime and never a disposed one.
@@ -159,30 +217,60 @@ export default Plugin.define({
       // The host-tool bridge (ARCHITECTURE §4.6): on by default, off for `null` and `[]`.
       // An explicit array is an allowlist; absent is automatic, and automatic means the
       // empty array — the session advertises what each request actually carried.
-      const decision = decideHostTools(options.hostTools)
+      const decision = decideHostTools(merged.settings.hostTools)
       const wiring = wireBridge(
         decision,
-        decision.mode === "off" ? undefined : bridgeBinaryOption(options.bridgeBinary, env),
+        decision.mode === "off" ? undefined : bridgeBinaryOption(merged.settings.bridgeBinary, env),
         fileURLToPath(new URL("./bridge.mjs", import.meta.url)),
       )
-      if (wiring.disabled !== undefined) console.error(wiring.disabled)
+      if (wiring.disabled !== undefined) notifier.notify("warning", wiring.disabled)
       const bridge = wiring.bridge
       const hostTools =
         bridge === undefined ? undefined : decision.mode === "allow" ? [...decision.tools] : []
+      // The question surface (§4.7). It is this host's own form API, not a second
+      // server: the pid check keeps a form from being created in another process's
+      // database. Discovery starts here, beside the activation, and is awaited only by
+      // the handshake of a child — never before the spare's spawn, so a slow host
+      // service cannot delay the runtime's cold start (ARCHITECTURE §3.1).
+      const forms = formSource({ hostPID: process.pid })
+      // One line, from the first answer, without holding activation on it. A failure
+      // is a logged disable and `question` stays bridged.
+      void forms().then((surface) => {
+        log.line(
+          surface.forms === undefined
+            ? `[vibe-agent] elicitation.disabled ${surface.disabled ?? "no form surface was found"}`
+            : "[vibe-agent] elicitation.ready host form surface",
+        )
+      })
+      // The idle retirement's bound (ARCHITECTURE §3.1): the setting is minutes, the
+      // registry reads milliseconds, and `0`/`false`/absent never retire.
+      const idleMs = idleTimeoutMs(merged.settings.idleTimeout)
       const sessions = new Sessions({
         launcher: { binary, args, env, containment },
         store,
-        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content)
-        // on stderr, which OpenCode's server log captures.
-        ...(env.VIBE_AGENT_DEBUG
-          ? { note: (event: string, data?: Record<string, unknown>) => console.error(`[vibe-agent] ${event} ${JSON.stringify(data ?? {})}`) }
-          : {}),
+        // Every refusal this part raises that a user has to act on is a notice, not only a
+        // stream error: the toast it earns is decided in one place (§3.11).
+        notify: (level, message, options) => {
+          notifier.notify(level, message, options)
+        },
+        // The billing switch (§5), from the file alone: `false` refuses a turn while the
+        // account's allowance is spent, and a missing key follows the account.
+        allowPayg: merged.settings.allowPayg ?? true,
+        // How long a session may have nothing to do before its child is retired (§3.1),
+        // read in milliseconds so the registry decides nothing about the setting's unit.
+        idleTimeoutMs: idleMs,
+        // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content) on
+        // stderr and in this plugin's own log file (§3.11), each payload bounded and one
+        // activation capped at 200 of them.
+        ...(env.VIBE_AGENT_DEBUG ? { note: (event, data) => log.debug(event, data) } : {}),
         directory,
+        history,
         // The public Effect assertion: the session owns the fiber that runs it.
         assert: (input) =>
           ctx.permission.assert(input as unknown as Parameters<typeof ctx.permission.assert>[0]),
-        ...(hostTools === undefined ? {} : { hostTools }),
-        ...(bridge === undefined ? {} : { bridge }),
+        ...(hostTools === undefined ? undefined : { hostTools }),
+        ...(bridge === undefined ? undefined : { bridge }),
+        forms,
         containment,
         // The permission surface, used only to reject the one request an unattended ask
         // for a bridged tool published, as soon as it is published.
@@ -196,7 +284,7 @@ export default Plugin.define({
                       sessionID,
                       requestID,
                       decision,
-                      ...(message === undefined ? {} : { message }),
+                      ...(message === undefined ? undefined : { message }),
                     } as unknown as Parameters<typeof ctx.permission.reply>[0]),
                   )
                 },
@@ -210,7 +298,7 @@ export default Plugin.define({
       if (bridge !== undefined) {
         const failure = yield* Effect.promise(() => sessions.ready())
         if (failure !== undefined) {
-          console.error(`[vibe-agent] hostTools.disabled ${failure}`)
+          notifier.notify("warning", `hostTools.disabled ${failure}`)
           hostBridge = false
         }
       }
@@ -220,20 +308,24 @@ export default Plugin.define({
       // that lost the file, is one logged line and nothing else (§2.4).
       const bundled = bundledSkill()
       if ("failure" in bundled) {
-        console.error(`[vibe-agent] skill.disabled ${bundled.failure}`)
+        notifier.notify("warning", `skill.disabled ${bundled.failure}`)
       } else {
         const registration = yield* registerSkill(ctx.skill, bundled.skill)
         if (registration === undefined) {
-          console.error("[vibe-agent] skill.disabled the host's skill registry publishes no `transform`")
+          notifier.notify("warning", "skill.disabled the host's skill registry publishes no `transform`")
         } else {
           yield* Effect.addFinalizer(() => registration.dispose)
           // The seed's bridge note names this skill, so the sessions know it is servable
           // before the first turn renders one (§4.6).
           sessions.skillRegistered(bundled.skill.id)
-          console.error(`[vibe-agent] skill.registered ${bundled.skill.id}`)
+          notifier.notify("info", `skill.registered ${bundled.skill.id}`)
         }
       }
       register(generation, sessions)
+      // Registered before the sessions' own finalizer, so it runs after it: the notes a
+      // teardown raises are counted before the one line that says how many were dropped, and
+      // it runs even when that teardown throws.
+      yield* Effect.addFinalizer(() => Effect.sync(() => log.dispose()))
       // Registered here, before anything else can fail: an activation that dies
       // during the rest of setup must not leave its runtime in the router.
       const discovery = new AbortController()
@@ -309,6 +401,21 @@ export default Plugin.define({
           ),
       )
 
+      // OpenCode's own branch events carry the boundary message id the provider
+      // request cannot carry. The registry turns them into Vibe's native
+      // `session/fork` / `rewind/to` when it can name the journal entry, and
+      // leaves the lineage fallback in place when it cannot.
+      yield* Effect.forkScoped(
+        ctx.event
+          .subscribe({
+            types: [...BRANCH_EVENTS],
+          })
+          .pipe(
+            Stream.runForEach((event) => Effect.promise(() => applyBranchEvent(sessions, event))),
+            Effect.catchCause(() => Effect.void),
+          ),
+      )
+
       // With the bridge up, a `permission.asked` for one of our bridged calls is
       // unattended by definition (a Vibe-hosted session has no OpenCode UI), so
       // it is rejected as soon as it is published and the park fails with the
@@ -351,16 +458,19 @@ export default Plugin.define({
       // The `context` hook is not the bridge's: the request's message ids are what keep
       // a steer from cancelling the turn its own message starts, because the host
       // publishes an inbox event for every prompt and the inbox id is the message id
-      // (§3.5). The wake publication inside it stays the bridge's (§3.9): a subagent
-      // background notification is enqueued on the bus before the request that carries
-      // it is built, and the ids cannot travel in the prompt itself — core strips them —
-      // so the intersection of the pending set with those ids is published as a provider
+      // (§3.5). It is also the only place OpenCode's own message ids are visible, so
+      // the branch registry reads the same snapshot for native fork/rewind. The wake
+      // publication inside it stays the bridge's (§3.9): a subagent background
+      // notification is enqueued on the bus before the request that carries it is
+      // built, and the ids cannot travel in the prompt itself — core strips them — so
+      // the intersection of the pending set with those ids is published as a provider
       // option the model reads back in `doStream`. With the bridge off nothing is
       // tracked and no option is written.
       yield* ctx.session.hook(
         "context",
         (event) =>
           Effect.sync(() => {
+            sessions.observeContext(event.sessionID, event.messages)
             const ids = event.messages.map((message) => message.id)
             sessions.requestIds(
               event.sessionID,
@@ -408,12 +518,12 @@ export default Plugin.define({
             // failure leaves (ARCHITECTURE §3.7). It is produced for every error, never
             // only for the shapes `discoveryFailureLine` names.
             .then((found) => {
-              if (found.warning) console.error(`[vibe-agent] discovery.cleanup ${sanitize(found.warning)}`)
+              if (found.warning) notifier.notify("warning", `discovery.cleanup ${sanitize(found.warning)}`)
               return found
             })
             .catch((error: unknown) => {
               const line = discoveryFailureLog(error, discovery.signal.aborted)
-              if (line) console.error(line)
+              if (line !== undefined) notifier.notify("error", line)
               throw error
             }),
         )
@@ -422,7 +532,7 @@ export default Plugin.define({
         // a discovery that ran and named none. Activation cannot report it, because there
         // the same condition is "no cache yet", which is the ordinary first start.
         if (next === undefined) {
-          console.error(catalogEmptyLine())
+          notifier.notify("error", catalogEmptyLine())
           return
         }
         catalog = [...next.row.models]
@@ -441,7 +551,7 @@ export default Plugin.define({
           }),
         )
         if (Exit.isFailure(published) && (Cause.hasFails(published.cause) || Cause.hasDies(published.cause))) {
-          console.error(catalogPublishLine(Cause.squash(published.cause)))
+          notifier.notify("error", catalogPublishLine(Cause.squash(published.cause)))
         }
       }).pipe(Effect.catchCause(() => Effect.void))
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
@@ -456,8 +566,12 @@ export default Plugin.define({
     }).pipe(Effect.orDie),
 })
 
-/** The marker every failed discovery carries, and what the empty-reason check measures against. */
-const FAILED = "[vibe-agent] discovery.failed "
+/**
+ * The event every failed discovery reports, and what the empty-reason check measures
+ * against. Bare, without the `[vibe-agent]` marker: `Notifier` composes that, so there is
+ * exactly one place a line can lose it (§3.11).
+ */
+const FAILED = "discovery.failed "
 
 /**
  * The arguments a catalogue refresh hands discovery (ARCHITECTURE §3.7).
@@ -539,7 +653,7 @@ function failureText(cause: unknown): string {
  * which every fresh start has for a second before the models arrive.
  */
 export function catalogEmptyLine(): string {
-  return "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had"
+  return "catalog.empty discovery returned no models; the provider keeps the model list it had"
 }
 
 /**
@@ -549,7 +663,7 @@ export function catalogEmptyLine(): string {
  * cache on the previous list with nothing in the host's log to say why.
  */
 export function catalogPublishLine(cause: unknown): string {
-  return `[vibe-agent] catalog.failed ${sanitize(cause, 400)}`
+  return `catalog.failed ${sanitize(cause, 400)}`
 }
 
 /**
@@ -654,6 +768,114 @@ export function vetRetry(): (event: { decision: { retry: boolean; delay?: number
     })
 }
 
+/** The host events native fork/rewind reads. */
+export const BRANCH_EVENTS = [
+  "session.forked",
+  "session.revert.staged",
+  "session.revert.cleared",
+  "session.revert.committed",
+] as const
+
+/** The registry surface one branch event reaches; a test drives it without a child. */
+export interface BranchSessions {
+  forked(input: { readonly sessionID: string; readonly parentID: string; readonly boundary: ForkBoundary }): Promise<void>
+  revertStaged(input: { readonly sessionID: string; readonly to: string }): void
+  revertCleared(sessionID: string): void
+  reverted(input: { readonly sessionID: string; readonly to: string }): Promise<void>
+}
+
+/**
+ * Hands one host event to the registry: the decode above decides what it is, and this is
+ * the only place an event turns into a call. A fork and a committed revert are awaited,
+ * because the registry serialises them against the session; the two staged bookkeeping
+ * calls are synchronous.
+ */
+export async function applyBranchEvent(sessions: BranchSessions, event: HostEvent): Promise<void> {
+  const action = branchEvent(event)
+  if (action === undefined) return
+  switch (action.kind) {
+    case "fork":
+      await sessions.forked(action)
+      return
+    case "revert-staged":
+      sessions.revertStaged(action)
+      return
+    case "revert-cleared":
+      sessions.revertCleared(action.sessionID)
+      return
+    case "revert-committed":
+      await sessions.reverted(action)
+  }
+}
+
+/** What one branch event asks the session registry to do. */
+export type BranchAction =
+  | {
+      readonly kind: "fork"
+      readonly sessionID: string
+      readonly parentID: string
+      readonly boundary: ForkBoundary
+    }
+  | { readonly kind: "revert-staged"; readonly sessionID: string; readonly to: string }
+  | { readonly kind: "revert-cleared"; readonly sessionID: string }
+  | { readonly kind: "revert-committed"; readonly sessionID: string; readonly to: string }
+
+/** The envelope a host event arrives in: a type, and a payload nothing has parsed yet. */
+export interface HostEvent {
+  readonly type?: string
+  readonly data?: unknown
+}
+
+/** Where OpenCode cut a fork, as the event spells it. */
+const FORK_BOUNDARY_EVENT = Schema.Struct({
+  type: Schema.Literals(["before", "through"]),
+  messageID: Schema.String,
+})
+
+/**
+ * The payload the four branch events carry, decoded rather than probed. Each kind reads
+ * the fields it needs: a fork names its parent and boundary, a staged revert its
+ * `revert.messageID`, a committed one its `to`, and a cleared one nothing.
+ */
+const BRANCH_EVENT_DATA = Schema.Struct({
+  sessionID: Schema.String,
+  parentID: Schema.optional(Schema.String),
+  boundary: Schema.optional(FORK_BOUNDARY_EVENT),
+  to: Schema.optional(Schema.String),
+  revert: Schema.optional(Schema.Struct({ messageID: Schema.String })),
+})
+
+/**
+ * Decodes one host branch event. OpenCode's payload is the only place the boundary
+ * message id exists — the provider request carries text, not ids — so the payload is
+ * decoded here, and an event of another shape is ignored rather than allowed to guess a
+ * boundary (§3.4).
+ */
+export function branchEvent(event: HostEvent | undefined): BranchAction | undefined {
+  const candidate = event?.data
+  if (!Schema.is(BRANCH_EVENT_DATA)(candidate)) return undefined
+  const data: Schema.Schema.Type<typeof BRANCH_EVENT_DATA> = candidate
+  switch (event?.type) {
+    case "session.forked": {
+      const { parentID, boundary } = data
+      if (parentID === undefined || boundary === undefined) return undefined
+      return { kind: "fork", sessionID: data.sessionID, parentID, boundary }
+    }
+    case "session.revert.staged": {
+      const to = data.revert?.messageID
+      return to === undefined ? undefined : { kind: "revert-staged", sessionID: data.sessionID, to }
+    }
+    case "session.revert.cleared":
+      return { kind: "revert-cleared", sessionID: data.sessionID }
+    case "session.revert.committed": {
+      const to = data.to
+      return to === undefined ? undefined : { kind: "revert-committed", sessionID: data.sessionID, to }
+    }
+    default:
+      return undefined
+  }
+}
+
 /** What the host hands a command when it runs: the arguments typed after it, and how to deliver it. */
 export interface CommandInvocation {
   readonly sessionID: string
@@ -737,6 +959,48 @@ export function registerCommands(
     .pipe(Effect.asVoid)
 }
 
+/**
+ * The server part's end of §3.10: the log a surface replays and the event every notice
+ * accepted afterwards is published on.
+ *
+ * The domain is a thunk, not a value, because the host may publish no `rpc` group at all —
+ * an older build, or a stripped one. Reading `ctx.rpc.register` on such a host throws
+ * before an Effect exists, which is why the registration is built inside `Effect.sync` and
+ * run through `Effect.exit`: both that throw and a domain that refuses the definition are
+ * a Cause, and a Cause is a `notices.unavailable` line, never a failed activation (§2.4).
+ * The toasts are what is lost; the log line and this part's own `pending` are not.
+ */
+export function registerNotices(
+  domain: () => Plugin.Context["rpc"] | undefined,
+  notices: NoticeChannel,
+  notifier: Notifier,
+): Effect.Effect<void, never, Scope.Scope> {
+  return Effect.gen(function* () {
+    const registered = yield* Effect.exit(
+      Effect.sync(() => {
+        const rpc = domain()
+        if (rpc === undefined) return Effect.succeed(undefined)
+        return rpc.register(NOTICES_RPC, { pending: () => Effect.sync(() => notices.pending()) })
+      }).pipe(Effect.flatten),
+    )
+    if (Exit.isFailure(registered)) {
+      notifier.notify("warning", `notices.unavailable ${sanitize(Cause.squash(registered.cause), 400)}`)
+      return
+    }
+    const registration = registered.value
+    if (registration === undefined) {
+      notifier.notify("warning", "notices.unavailable this host publishes no rpc domain")
+      return
+    }
+    const detach = notices.attach((entry) => {
+      // A fire-and-forget publish: the notice was already logged, and an event nobody
+      // received is not worth failing the code that raised a real problem.
+      Effect.runFork(registration.events.emit(NOTICE_EVENT, entry))
+    })
+    yield* Effect.addFinalizer(() => Effect.sync(detach))
+  })
+}
+
 /** The fields of the public `model.request` hook this plugin reads. */
 export interface ModelRequestEvent {
   readonly sessionID: string
@@ -795,7 +1059,7 @@ export function modelInfo(model: CatalogModel, image = false): Model.Info {
     // merged over these settings.
     settings: {
       mode: DEFAULT_APPROVAL_MODE,
-      ...(effort === undefined ? {} : { thinking: effort }),
+      ...(effort === undefined ? undefined : { thinking: effort }),
     },
   } as unknown as Model.Info
 }
@@ -844,7 +1108,7 @@ export interface RuntimeOptions {
  *
  * A value that is absent — or null, which a JSON configuration often uses for "no value" —
  * is not a mistake, and a path that is simply not usable is `locate`'s own failure, which
- * already names the install command.
+ * names the path it tried, the setting it came from, and the install command.
  */
 export function optionFailure(options: RuntimeOptions): RuntimeFailure | undefined {
   const binary = options.binary
@@ -904,7 +1168,7 @@ export function wireBridge(
   if (binary === undefined) {
     return {
       disabled:
-        "[vibe-agent] hostTools.disabled no JavaScript runtime for the private host bridge; " +
+        "hostTools.disabled no JavaScript runtime for the private host bridge; " +
         "set the plugin option `bridgeBinary` to node, or put `node` on PATH",
     }
   }

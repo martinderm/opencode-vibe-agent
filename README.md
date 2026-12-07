@@ -31,9 +31,12 @@ policy of its own.
   or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
-- **A Vibe subscription** with pay-as-you-go **disabled** — see [Sign in](#sign-in-once).
-- **Bun** on the host that runs OpenCode. The Windows containment path uses `bun:ffi` and fails closed when the runtime
-  cannot provide it.
+- **A Vibe subscription** — see [Sign in](#sign-in-once). The plugin follows the account's own pay-as-you-go setting:
+  usage past the allowance is billed to the top-up when it is on, and refused by Mistral when it is off.
+- **Bun**, or a host that loads plugins under Node: the package is plain TypeScript that Node's strip-only mode
+  erases, and `erasableSyntaxOnly` in `tsconfig.json` keeps it to syntax both runtimes accept. The Windows containment
+  path uses `bun:ffi` and fails closed when the runtime cannot provide it, so on Windows a host without it needs
+  `containment: "taskkill"` ([Options](#options)).
 
 ## Install
 
@@ -44,7 +47,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.3.1`.
+`opencode plugin add opencode-vibe-agent@0.4.0`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -70,7 +73,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.3.1"]
+  "plugins": ["opencode-vibe-agent@0.4.0"]
 }
 ```
 
@@ -86,7 +89,8 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
 | `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
-| `containment` | `"job"`, or `"taskkill"` | `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
+| `containment` | `"job"`, or `"taskkill"` | Read from [`vibe-agent.json`](#the-configuration-file) only. `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
+| `idleTimeout` | number of minutes, or `false` | Five by default. How long a session may have nothing to do — no turn running or queued, no tool call OpenCode is executing for Vibe, no question waiting for an answer, no background result waiting for the next message — before its `vibe-acp` child is ended. The next message spawns one and reopens the same Vibe session, so the cost is the runtime's cold start, never the conversation. `0` or `false` keeps every child for as long as OpenCode runs. See below, including what each choice costs. |
 
 `containment` keeps the default fail-closed: on a Windows host without `bun:ffi` a Vibe child is refused unless
 `containment: "taskkill"` is set. The option changes only how Windows owns and ends the tree; it never relaxes a
@@ -119,6 +123,23 @@ failing is never restarted in a loop. The pre-start is a head start, never a dep
 to another provider, because the plugin cannot know at activation whether any message will use Vibe. `false` turns it
 off and starts nothing.
 
+`idleTimeout` decides when a quiet session gives its process back, and it is the one end a headless run reaches:
+`opencode run` finishes its turn and exits without deleting its session, so before this setting one `vibe-acp` stayed
+resident per run, with nothing bounding how many. Five minutes is the default. A session is only retired when it has
+genuinely nothing to do — no turn running or queued, no bridged tool call OpenCode is still executing, no question on
+the dock, no background result waiting for the next message — and the check is repeated when the timer fires, so a
+session that picks up work keeps its child. The next message then spawns a child and `session/load`s the same Vibe
+session: the conversation, its journal and its native state are exactly as they were, and what the retirement costs is
+the runtime's cold start — a second or two, the same wait a `prestart` of `false` leaves on the first message. `0` or
+`false` never retires, for a machine with memory to spare and no patience for that wait; a larger number keeps sessions
+warm across longer pauses at the price of the memory. The spare `prestart` keeps is separate: it is not a session's child
+and no `idleTimeout` reaches it.
+
+A reopen that fails — the log was removed, the Vibe home changed, another client holds the session — is not the error it
+is for a crashed child: the plugin is what ended that child, so the next message starts a new Vibe session and seeds it
+with the history OpenCode still shows, and one warning says what that cost. The messages survive; Vibe's own tool,
+approval and cache state starts over.
+
 `hostTools` is on by default and exposes whatever OpenCode passes this provider on each request, minus the tools Vibe
 already has natively: bridging `bash` or `read` would only give the model two ways to do one thing. What is left is
 reached through a private MCP server the plugin declares on every Vibe session, so Vibe can call an OpenCode native
@@ -129,9 +150,15 @@ plugin reload, or a new OpenCode session. An explicit array narrows the list to 
 Vibe's own fails activation. A name the host does not pass is inert: the advertised set is whatever the host sends, so
 it cannot be enumerated at activation, and a typo narrows instead of failing. Two descriptors are skipped rather than
 costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
-each logged once per session as `tools.skipped` with the reason. `todowrite`, `question` and `skill` are advertised with
-one leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
-OpenCode's skill folders. `subagent` is advertised with one saying its child runs in the background and its result
+each logged once per session as `tools.skipped` with the reason. `todowrite` and `skill` are advertised with one
+leading sentence that points the model at the host's version, because those render in OpenCode's interface and read
+OpenCode's skill folders. `question` is bridged like them, except on a session whose Vibe child was told it can ask
+natively: there the plugin is talking to its own OpenCode service, so Vibe's `ask_user_question` is enabled and
+OpenCode's question dock renders it, with no 60 s MCP bound (§4.7). `question` is then dropped from the automatic
+`hostTools` set, because a second 60 s-bound copy of the same answer would only make the model choose; an explicit
+`hostTools` list that names `question` keeps it. If that surface is missing — no service, another process's service, or
+a runtime that refuses the capability — the bridge keeps `question` exactly as before, and the next session asks again.
+`subagent` is advertised with one saying its child runs in the background and its result
 arrives as a new message only after the turn ends, so the model must not wait or poll for it, including with its own
 wait tool, but finish its remaining steps and end the turn. The same steer says what the call takes: `model` is
 `provider/model` or `provider/model#variant`, written exactly as the user gave it and called at once, or left out so the
@@ -156,6 +183,43 @@ bridge and only the bridge: no bridge process, no MCP server declared in a sessi
 exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
 placeholder model, and the `thought_level` reasoning-level lookup.
 
+### The configuration file
+
+The plugin reads one file of its own, `vibe-agent.json`, in OpenCode's global config directory:
+`$OPENCODE_CONFIG_DIR` when it is set, otherwise `<XDG_CONFIG_HOME|~/.config>/opencode`. OpenCode roots its global
+directories on XDG on every platform, so on Windows that is `%USERPROFILE%\.config\opencode`, not `%APPDATA%`. Creating
+the file is optional and nothing else needs to be done after editing it: restart OpenCode, and the plugin reads it at
+activation.
+
+```json
+{
+  "binary": "/home/you/.local/bin/vibe-acp",
+  "prestart": true,
+  "containment": "job",
+  "hostTools": ["subagent"]
+}
+```
+
+| Key | Value | Meaning |
+| --- | --- | --- |
+| `binary` | non-empty string | The `vibe-acp` executable, as the `binary` option. |
+| `args` | array of non-empty strings | Extra arguments for `vibe-acp`, as the `args` option. |
+| `prestart` | boolean | As the `prestart` option. |
+| `bridgeBinary` | non-empty string | The JavaScript runtime for the host bridge, as the option of the same name. |
+| `hostTools` | `null`, or an array of names | As the `hostTools` option; `null` turns the bridge off. |
+| `containment` | `"job"` or `"taskkill"` | The Windows containment mode ([Options](#options)). **Read from this file only.** |
+| `allowPayg` | boolean | `false` refuses a turn before it is sent while the account's Vibe allowance is spent, naming this setting and the reset day; absent follows the account, which is what Mistral does anyway. At most one turn per allowance period can still cross 100%, because the reading that shows it arrives after the turn that spent it. **Read from this file only.** |
+| `idleTimeout` | number of minutes, or `false` | How long a session may have nothing to do before its child is ended, as the option of the same name. Five when absent; `0` or `false` never retires. |
+
+Two rules decide where a setting may come from. `containment` and `allowPayg` are read from this file **only**, because a
+cloned project's `opencode.json` can carry plugin options and neither a relaxed containment nor a spending switch may be
+set by a repository; the same key in the plugin options is ignored with a warning that names this file. Everything else
+works from either place, and **the file wins** over the same option in `opencode.json`.
+
+The file is validated strictly and never fails a start. A key the plugin does not know, and a value that does not fit its
+key, are ignored; one warning names the file and lists every entry it left out, and the rest of the file still applies.
+A file that is not there is the defaults, with no warning.
+
 ### The bundled skill
 
 The package ships one skill, `skills/vibe-agent-host-tools/SKILL.md`, and registers it on OpenCode's own skill registry
@@ -170,11 +234,28 @@ own in a primary session, in a child session and in a setup with no other plugin
 
 When the runtime is missing or below 3.2.0, the notice is the placeholder model's reply: pick
 `vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated` and any message returns the explanation and the command
-that fixes it. This works the same in the TUI and the desktop GUI.
+that fixes it. This works the same in the TUI and the desktop GUI, so it is the reading to rely on.
 
-The package also exports a TUI entrypoint (`exports["./tui"]`, `src/tui.ts`) meant to show the same message as a
-startup toast. In OpenCode 2.4.3 that toast does not appear, in the TUI or the GUI, so do not rely on it. Making it
-appear is planned ([Planned](#planned)).
+The package also exports a TUI entrypoint (`exports["./tui"]`, `src/tui.ts`), which the host loads for a plugin whose
+`./tui` export resolves, and the TUI shows an `error` toast titled **Vibe Agent** at startup when the runtime does not
+resolve — the failure's own message, the command that fixes it, and the note that the placeholder model carries the full
+steps. The entry judges the runtime named by [`vibe-agent.json`](#the-configuration-file) or, failing that, the option in
+`opencode.json`, so it and the server refuse the same install; a settings file it had to ignore is a `warning` toast in
+the same place. A usable runtime and a clean file say nothing at all.
+
+A warning the server raises reaches both surfaces. The server part has no surface of its own and cannot publish the
+TUI's own toast event, so it publishes its notices over its own RPC instead: the TUI calls `pending` once at startup and
+subscribes to `rpc.opencode-vibe-agent.notice`, shows one `error` or `warning` toast per notice, and drops a problem the
+server already reported rather than wording it a second time. The desktop app does the same through
+`exports["./gui-experimental"]` (`src/gui-experimental.cjs`): a focused window gets a toast, an unfocused one a system
+notification, once per notice across every window. The GUI entry is the reason the plugin declares the id
+`opencode-vibe-agent`: the app refuses a plugin id that is `opencode` or nests under it, and the plugin used to declare
+`opencode.vibe-agent`.
+
+Both surfaces also word the one notice they can raise themselves — a runtime that is missing or too old — with the same
+sentence the server uses, so one problem is one toast. What the id change costs is stated in the
+[CHANGELOG](CHANGELOG.md#040--2026-12-07): the id names the plugin's storage, so a catalogue cache and a session
+mapping written by 0.3.x are not read.
 
 ### From source
 
@@ -205,9 +286,10 @@ cd opencode-vibe-agent && bun install
 
    The browser sign-in stores the Vibe key in the OS keyring (service `ai.mistral.vibe`) and deletes any plaintext copy
    from that run's home `.env`. The plugin reads nothing, stores nothing and copies nothing.
-3. **Turn off pay-as-you-go billing** for that account. The plugin refuses to send a prompt when Vibe reports
-   `budget.paygEnabled` anything other than `false`, so an enabled top-up stops the provider rather than billing you
-   past the subscription.
+3. **Decide where usage past the allowance goes.** Pay-as-you-go is the account's own setting and the plugin follows it:
+   with the top-up off, Mistral refuses a turn past 100% of the subscription allowance; with it on, Mistral bills that
+   usage to the top-up. Set [`allowPayg: false` in `vibe-agent.json`](#the-configuration-file) to have the plugin refuse
+   such a turn before it is sent instead.
 4. Add the plugin entry and restart OpenCode.
 
 The child inherits your environment with exactly one name removed: `MISTRAL_API_KEY`. Vibe then selects the credential
@@ -226,11 +308,18 @@ extensions — `_identity/read` and `_account/read` — and requires all of:
   other product lines on other allowances;
 - **the credential is Vibe's** — either an `apiKey` view whose scope is `vibe` (what the official sign-in stores) or no
   `apiKey` at all, which is Vibe's own user token;
-- **`budget.paygEnabled === false`**, literally. A budget view that is absent or malformed is not evidence that
-  pay-as-you-go is off, so the request is refused before any prompt rather than risk billing past the allowance.
+- **a budget view whose `paygEnabled` is a literal boolean.** The setting itself is followed, never overridden: it says
+  which allowance the account runs on. An answer the plugin cannot read — no budget view, or a `paygEnabled` that is
+  not a boolean — is refused before any prompt, with the value named, because following the account means being able to
+  read it.
 
-Anything missing or malformed fails closed. What the gate does **not** verify is the remaining allowance: Vibe enforces
-that itself and a quota error surfaces as Vibe reports it.
+Anything missing or malformed fails closed. Pay-as-you-go is otherwise the account's own setting, and Mistral enforces
+the allowance. The plugin reads the account again after every turn it completes, so a turn that spends the allowance
+past 100% with the top-up on is reported once per allowance period (a log line and a toast) instead of billing silently.
+With the top-up off, the same turn is refused by Mistral, and the plugin turns that refusal into the sentence that names
+the dashboard switch and the day the allowance resets. [`allowPayg: false`](#the-configuration-file) refuses the turn
+locally instead, at the cost of at most one turn per period: the reading that shows the allowance is spent arrives after
+the turn that spent it.
 
 ## Models and reasoning effort
 
@@ -608,9 +697,9 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ## Sessions, reloads and recovery
 
-- **One persistent Vibe session per OpenCode session.** A plugin restart, a cancelled turn or a crashed child respawns
-  `vibe-acp` and `session/load`s the same Vibe session, so context survives host reloads. A steer is the exception: it
-  keeps the child it cancelled.
+- **One persistent Vibe session per OpenCode session.** A plugin restart, a cancelled turn, a crashed child and an idle
+  retirement all respawn `vibe-acp` and `session/load` the same Vibe session, so context survives host reloads. A steer
+  is the exception: it keeps the child it cancelled.
 - **A message sent while a turn runs steers it.** OpenCode delivers a message typed mid-turn as a steer: the plugin
   cancels the running Vibe turn with `session/cancel`, and the host's next request carries the message to the same
   session, so neither the child nor the conversation is lost. The cancelled turn ends as a normal stop, keeps what it
@@ -639,9 +728,15 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
   that never arrived. When it cannot prove that, a compacted or trimmed replay cannot show the message never arrived, so
   the session keeps its refusal and nothing is sent — and a recovery that cannot be recorded refuses the request rather
   than run on a count that was never stored.
-- **History lineage restarts the Vibe session.** If an OpenCode request no longer extends the user messages already
-  delivered (you edited or reverted a message, switched provider, restored a fork), the plugin starts a new Vibe session
-  seeded with the rendered OpenCode history and streams a short visible notice. That first request is not cache-warm.
+- **History lineage prefers a native branch, then restarts.** If an OpenCode request no longer extends the user messages
+  already delivered (you edited or reverted a message, switched provider, restored a fork), the plugin first uses Vibe's
+  `session/fork` or `rewind/to` when the boundary is the edge of one Vibe prompt. That keeps the retained session's tool,
+  approval and cache state. The boundary is found by position: the plugin stores one small count per Vibe journal entry,
+  the `session/load` replay supplies the entry ids, and the `k`-th OpenCode user message is placed in the entry those
+  counts put it in — so three identical "go" messages name three different entries. A boundary inside a multi-message
+  prompt, a runtime without those methods, or a failed branch operation falls back to a new Vibe session seeded with the
+  rendered OpenCode history, with a short visible notice; that first request is not cache-warm. The workspace stays
+  OpenCode's: it restores the files a revert touches, and the plugin asks Vibe not to.
 - **A host plugin reload ends running Vibe turns**, and the next turn respawns. OpenCode also keeps the language model
   it built before the reload, so each activation routes its cached models by a per-request generation header and they
   keep working instead of failing with "the plugin is shutting down"; a request that arrives while no generation is
@@ -656,7 +751,23 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 
 ## Known limitations and planned work
 
-### Known limitations in 0.3.1
+### Native branch limitations
+
+- **Native branch needs a prompt-edge boundary.** Vibe's fork cursor is a user-message journal id and its rewind cursor
+  removes that whole journal entry. A boundary inside a prompt that carried several OpenCode user messages cannot be
+  named exactly, so it uses the lineage seed instead. Forking before the first message is an empty fork, which Vibe
+  rejects; that boundary also falls back.
+- **`session/fork` is unstable in ACP, and `rewind/to` is Vibe's own.** Vibe 3.2.0 marks the fork method unstable and
+  serves `rewind/to` as an extension whose wire name carries ACP's `_` prefix, with no capability flag for it; the plugin
+  only forks when the runtime advertises the capability and only rewinds on a runtime this build's version floor admits.
+  An older runtime answers the request with `-32601` or `-32602`, and a newer one whose payload changes answers with an
+  error too. Either way nothing is cut and the seed above runs, so an upgrade or a downgrade costs the native session,
+  never the turn.
+- **A session that predates this release branches once on the seed.** Rows written by 0.3.1 carry no per-entry counts,
+  so the first fork or revert after upgrading cannot name a journal entry and falls back; the counts exist from the next
+  accepted prompt on, and nothing is refused either way.
+
+### Known limitations in 0.4.0
 
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
@@ -682,7 +793,10 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - **Host MCP tools are capped at 60 s.** Vibe caps every tool call provided by an ACP *client* at 60 s, and this
   plugin declares its bridged tools that way, so with `hostTools` at its default every bridged call is under that cap.
   A call that is not fails closed with an `isError` result and the step aborts, rather than hanging.
-  Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. Upstream:
+  Servers you configure in Vibe's own `config.toml` run natively inside Vibe and are not affected. The native question
+  path is not an MCP call: when the form surface is available it uses ACP elicitation, and its wait is bounded at thirty
+  minutes instead — long enough for a person to read and answer, since a question is not a tool call. When it is not,
+  `question` is bridged and capped like every other bridged tool. Upstream:
   [mistral-vibe#1692](https://github.com/mistralai/mistral-vibe/issues/1692).
 - **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
   a server for its tools once, so a tool that appears later arrives with the next session
@@ -737,30 +851,79 @@ this provider fails with an error naming `agents.title.model` or `agents.compact
 - Host tool calls that legitimately run longer than Vibe's fixed 60 s MCP cap.
 - Per-session tool toggles, if Vibe adds a switch for them.
 - An OpenCode-native mode in which Vibe's own built-in tools are off.
-- A startup toast for a missing or outdated runtime, in the TUI and the GUI app. Until then the placeholder model's
-  reply is the notice ([The startup notice](#the-startup-notice)).
+- Notifications in the desktop app for a notice raised before the app window exists. The window replays the server's log
+  when it starts, so nothing is lost; what is missing is a toast for a window that has not opened yet.
 
 ### Diagnostics
+
+Every warning and error the plugin raises is one line, written twice: on stderr and in the plugin's own log file. The
+line is `[vibe-agent] <message>`, and it is in `opencode-vibe-agent.log` inside OpenCode's log directory, next to the
+files OpenCode rotates itself ([Troubleshooting: where the logs are](#troubleshooting-where-the-logs-are)) — OpenCode
+does not keep a plugin's stderr, so the file is the copy a report is read from. A repeat of the same line at the same
+level is dropped, so a discovery that fails on every refresh leaves one line per reason rather than one per attempt.
+`info` notices (`runtime.resolved`, `skill.registered`) are log lines only.
+
+Every one of those lines is also a toast on the surface that is running ([The startup notice](#the-startup-notice)): the
+TUI shows what the server replayed or published — the settings file's ignored entries, an option it cannot honour, a
+runtime that is missing or too old, a discovery or catalogue failure, the containment opt-in, a bridge or skill that
+could not be registered, a credential refusal — plus what it reads itself at startup. An `error` stays up 20 s and a
+`warning` 8 s. In the desktop app a focused window shows a toast and an unfocused one a system notification. An `info`
+notice is never a toast.
 
 One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure. The catalogue reports itself as well, because an activation that offers no model
 is otherwise silent: one `discovery.failed` line carrying the reason and its cleanup cause, or a bounded reason for an
 error shape it cannot read; `catalog.empty` when discovery returned no models, so the list the cache held stays as it
 was; and `catalog.failed` when a discovered catalogue could not be written, or the provider could not be reloaded after
-it. A refresh aborted by teardown reports nothing. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to print
-one line per lifecycle event to stderr as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
+it. A refresh aborted by teardown reports nothing, and a settings file with an entry the plugin could not use is one line
+naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to write
+one line per lifecycle event as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,
 `tools.advertised`, `tools.skipped`, `tools.no-delegation`, `wake.enqueued`,
 `park.injected|resolved|refused|abandoned`, ...). The lines carry session ids, tool names, outcomes and reasons, never
-prompt, file or credential content. Start the server with `--print-logs` to see them.
+prompt, file or credential content, each payload is capped at 400 characters after the same redaction every message
+crosses, and one activation writes at most 200 of them — then one `debug.suppressed <n>` line says how many it dropped.
+Start the server with `--print-logs` to watch the same lines live.
+
+## Troubleshooting: where the logs are
+
+OpenCode does not record a plugin's stderr, so the plugin keeps its own log file beside OpenCode's. Every warning and
+error it raises, and every line `VIBE_AGENT_DEBUG` adds, is appended there with the instant and the process id:
+
+| OS | File |
+| --- | --- |
+| Linux | `~/.local/share/opencode/log/opencode-vibe-agent.log` |
+| macOS | `~/.local/share/opencode/log/opencode-vibe-agent.log` |
+| Windows | `%USERPROFILE%\.local\share\opencode\log\opencode-vibe-agent.log` |
+
+`XDG_DATA_HOME` replaces `~/.local/share` when it is set, on every platform, which is the rule OpenCode itself uses for
+the directory — on Windows too, so the file is never under `%LOCALAPPDATA%`. `grep '\[vibe-agent\]' <file>` is the
+starting point for a report; the same lines are on the server's stderr, which `--print-logs` shows live.
+
+Each line looks like `2026-12-07T08:24:47.123Z [4242] [vibe-agent] runtime.resolved /usr/local/bin/vibe-acp v3.2.0`, and
+every OpenCode process appends to the same file.
+
+The file is bounded and nothing has to be cleaned up by hand. Past 1 MiB it is renamed to `opencode-vibe-agent.log.1`
+and a fresh file is started, so a rotation that works leaves neither file holding more than 1 MiB plus the line that
+made it exceed, and there is only ever one backup: the one a rotation replaces is the only copy that goes. A refused
+rotation does not lift that bound either, which is what another process's open handle on Windows causes for as long as it
+holds the file: once the live file reaches 2 MiB, a line whose rotation was refused stays on stderr instead of entering
+it. The live file therefore never holds more than 2 MiB plus one line, and the backup no more than the live file a
+rotation renamed, so the pair is bounded at 4 MiB in the worst case and at 2 MiB while rotations keep up. One
+`log.rotation_blocked` line on stderr says which file stopped and at what size, and the file takes lines again by itself
+once a rotation succeeds or another process has rotated the oversized file away. A write that fails — a directory with no
+room, a permission problem — disables the file for that process after one `log.disabled` line on stderr: the plugin keeps
+serving turns and keeps writing its stderr lines.
 
 ## What is written where, and rollback
 
 | Location | What | Written by |
 | --- | --- | --- |
-| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
-| The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, at most 200 per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. | this plugin |
+| `vibe-agent.json` in OpenCode's global config directory | Your own settings for this plugin ([The configuration file](#the-configuration-file)). Read at activation and by the TUI entrypoint; never written. | you |
+| OpenCode plugin storage | `opencodeSessionId → {vibeSessionId, seen, messages, foreign, journal, wakes, pending, inflight}`, where `seen` is a count and a hash over the delivered messages' lineage keys — their rendered text plus a fingerprint per attached image, never the text or the payload itself, `foreign` is the ids of the assistant messages another provider produced that this Vibe session already received, `journal` is one `{ id, covers }` per Vibe journal entry — the id a `session/load` replay named it by and how many OpenCode user messages it carries, ids and counts only — `wakes` and `pending` are message ids a background result and a delivery still owe this session, and `inflight` marks a request that was admitted but whose outcome was never recorded. No message text. | this plugin |
+| The OS temp directory, `opencode-vibe-agent/` | one `discovery-*` directory per catalogue refresh, removed when that refresh ends; `discovery-*` entries older than 30 minutes are swept at the next activation, and so are 0.1.1's own `vibe-agent-discovery-*` directories beside it, within one budget of 200 removals per activation. A parent that is a link, a file or another user's directory is neither entered nor swept, and discovery falls back to `vibe-agent-discovery-*` beside it. On Linux and macOS, a bridge socket a crashed host left in the temp directory is swept at the next activation once nothing answers on it, and is never removed while it does. | this plugin |
+| OpenCode's log directory, `log/` | `opencode-vibe-agent.log`, one line per warning, error and debug note, each stamped with the instant and the process id; past 1 MiB it becomes `opencode-vibe-agent.log.1` and a fresh file starts, so a rotation that works leaves each file under 1 MiB plus the line that made it exceed, and a rotation that is refused stops the live file at 2 MiB plus one line instead of letting it grow ([Troubleshooting](#troubleshooting-where-the-logs-are)). | this plugin |
 | Your Vibe home (`~/.vibe`, or your `VIBE_HOME`) | Vibe's own `config.toml` defaults (model and thinking, when a session selects them), migration notes, session logs, caches | Vibe |
 | OS keyring | the Vibe credential | Vibe's setup flow |
 

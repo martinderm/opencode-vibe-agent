@@ -6,7 +6,18 @@
 
 import { readFileSync } from "node:fs"
 
-export const PLUGIN_ID = "opencode.vibe-agent"
+/**
+ * The id this plugin declares, which is also the id of its GUI bundle (ARCHITECTURE §3.10).
+ *
+ * `opencode` is the host's own id namespace and a plugin may not take it, or nest under it:
+ * the desktop app refuses an id equal to `opencode` or starting with `opencode.`
+ * (`packages/plugin/src/gui/host.ts`, `pluginIdAvailable`, v2.4.3), and a refused id is a
+ * GUI bundle that never runs — silently, because a server-reported plugin is optional. The
+ * hyphen is the whole difference: `opencode-vibe-agent` is the package's own name, so one
+ * identity names one thing, and the provider id stays a separate identity that a session's
+ * persisted model selections already name.
+ */
+export const PLUGIN_ID = "opencode-vibe-agent"
 export const PROVIDER_ID = "vibe-agent"
 export const PROVIDER_NAME = "Vibe Agent"
 export const PACKAGE_NAME = "opencode-vibe-agent"

@@ -18,11 +18,13 @@
 // that session back over the same pipe.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto"
-import { mkdirSync, rmSync, unlinkSync } from "node:fs"
-import { createServer, type Server, type Socket } from "node:net"
+import { lstatSync, mkdirSync, readdirSync, rmSync, unlinkSync, type Stats } from "node:fs"
+import { connect, createServer, type Server, type Socket } from "node:net"
 import { tmpdir } from "node:os"
+import { dirname, join } from "node:path"
 
 import { BRIDGE_SERVER } from "../config.ts"
+import { SWEEP_LIMIT } from "../temp.ts"
 
 /**
  * The environment variable one session's bridge token travels in, inside the
@@ -49,6 +51,111 @@ export const SOCKET_PATH_MAX = 103
 
 /** Where a socket goes when the platform's own temp directory is too deep for `sun_path`. */
 const SHORT_TEMP = "/tmp"
+
+/** How old an endpoint must be before a sweep looks at it at all (ARCHITECTURE §4.6). */
+export const ENDPOINT_TTL_MS = 30 * 60 * 1000
+
+/** How long one liveness probe may take before the endpoint is left alone for the next one. */
+const PROBE_MS = 1_000
+
+/** A generated name: `randomBytes(8)` as hex, so a name a caller chose is never a candidate. */
+const ENDPOINT_FILE = /^vibe-agent-bridge-[0-9a-f]{16}\.sock$/
+const ENDPOINT_DIRECTORY = /^vibe-agent-[0-9a-f]{16}$/
+
+/** One leftover endpoint: the entry to remove, and the socket that says whether it may go. */
+interface Leftover {
+  readonly path: string
+  readonly socket: string
+}
+
+/**
+ * Removes the endpoints in `root` that belonged to a generation which is gone (§4.6).
+ *
+ * `root` is the directory this bridge binds in — `dirname` of the socket path, or the parent
+ * of the private directory the too-deep-path form uses — so an activation sweeps only the
+ * place its own leftovers can be. An entry is a candidate by shape and age; whether it is
+ * *stale* is a connection attempt, because a generation that has been up for hours is exactly
+ * as old as a crashed one and unlinking its socket would refuse every session it opens next.
+ * At most `SWEEP_LIMIT` are probed in one activation, the same bound the scratch sweep uses,
+ * and nothing here throws: a leftover is not a reason to refuse an activation that serves
+ * every turn (§2.4).
+ */
+export async function sweepStaleEndpoints(root: string, now = Date.now()): Promise<void> {
+  // A named pipe disappears with its last handle: on Windows there is nothing to sweep.
+  if (process.platform === "win32") return
+  const leftovers = leftoversIn(root, now)
+  if (leftovers.length === 0) return
+  // Probed together, so one activation waits at most one probe's timeout for all of them.
+  const answers = await Promise.all(leftovers.map((entry) => alive(entry.socket)))
+  for (const [index, entry] of leftovers.entries()) {
+    if (answers[index] === true) continue
+    try {
+      rmSync(entry.path, { recursive: true, force: true })
+    } catch {
+      // Another process removed it first, or it is locked: the next sweep asks again.
+    }
+  }
+}
+
+/** The entries in `root` that could be a dead endpoint, at most `SWEEP_LIMIT` of them. */
+function leftoversIn(root: string, now: number): Leftover[] {
+  let names: string[]
+  try {
+    names = readdirSync(root)
+  } catch {
+    // Unreadable is not this activation's problem: nothing here can be proven abandoned.
+    return []
+  }
+  const horizon = now - ENDPOINT_TTL_MS
+  const uid = process.getuid?.()
+  const found: Leftover[] = []
+  for (const name of names) {
+    if (found.length >= SWEEP_LIMIT) break
+    // Two shapes: the socket itself, and the private directory the short-path form binds in.
+    const directory = ENDPOINT_DIRECTORY.test(name)
+    if (!directory && !ENDPOINT_FILE.test(name)) continue
+    const path = join(root, name)
+    let entry: Stats
+    try {
+      entry = lstatSync(path)
+    } catch {
+      continue
+    }
+    // `lstat` does not follow, so a link is skipped rather than entered, and only a socket is
+    // this plugin's to remove: a plain file wearing the name is somebody else's.
+    if (entry.isSymbolicLink()) continue
+    if (directory ? !entry.isDirectory() : !entry.isSocket()) continue
+    if (entry.mtimeMs > horizon) continue
+    // On a shared `/tmp` the name is claimable by anyone; another account's entry is not ours.
+    if (uid !== undefined && entry.uid !== uid) continue
+    found.push({ path, socket: directory ? join(path, "s.sock") : path })
+  }
+  return found
+}
+
+/**
+ * Whether a generation still answers at `socket`.
+ *
+ * Three answers, and the third is the reason this is not a bare `connect`: a connection that
+ * is established means the generation is running; `ECONNREFUSED` or `ENOENT` means nothing is
+ * listening; neither within `PROBE_MS` means this probe cannot tell, so the endpoint is
+ * treated as alive and the next activation asks again.
+ */
+function alive(socket: string): Promise<boolean> {
+  return new Promise((resolve) => {
+    const probe = connect(socket)
+    let settled = false
+    const settle = (answer: boolean) => {
+      if (settled) return
+      settled = true
+      probe.destroy()
+      resolve(answer)
+    }
+    probe.once("connect", () => settle(true))
+    probe.once("error", () => settle(false))
+    probe.setTimeout(PROBE_MS, () => settle(true))
+  })
+}
 
 /** Where one bridge listens, and the private directory the socket needs first. */
 export interface BridgeEndpoint {
@@ -211,6 +318,10 @@ export class Bridge {
    */
   start(): Promise<void> {
     this.listening ??= (async () => {
+      // The endpoint this generation will bind is not on disk yet, so the sweep sees only what
+      // an earlier generation left: one place, this bridge's own directory (§4.6).
+      const root = dirname(this.endpoint.directory ?? this.path)
+      await sweepStaleEndpoints(root)
       const directory = this.endpoint.directory
       if (directory !== undefined) {
         // Exclusive and private: an existing directory is somebody else's, and `/tmp` is
@@ -346,9 +457,10 @@ export class Bridge {
 }
 
 /**
- * Removes the socket file and the private directory this bridge created. A crash leaves
- * them behind — documented as a known limitation — but a clean stop does not. The socket
- * file is the platform's to unlink; a named pipe disappears with its last handle.
+ * Removes the socket file and the private directory this bridge created, on a clean stop.
+ * A crash leaves them behind until the next activation's sweep reaches them
+ * (`sweepStaleEndpoints`), which is why the sweep is judged by liveness rather than age. The
+ * socket file is the platform's to unlink; a named pipe disappears with its last handle.
  */
 function discard(endpoint: BridgeEndpoint): void {
   if (process.platform === "win32") return

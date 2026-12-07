@@ -26,6 +26,7 @@ import {
   SOCKET_LIMIT,
 } from "./lib/run-roots.ts"
 import { waitFor } from "./lib/harness.ts"
+import { logDirectory } from "../src/log.ts"
 
 /** A pid no process holds: a real process that has already exited. */
 async function deadPid(): Promise<number> {
@@ -47,6 +48,11 @@ describe("this run's temp directory", () => {
     expect(process.env.TMPDIR).toBe(root)
     expect(process.env.TEMP).toBe(root)
     expect(process.env.TMP).toBe(root)
+    // The plugin's own log file is the one thing that does not live in the temp directory:
+    // its directory is OpenCode's, resolved from `XDG_DATA_HOME` (ARCHITECTURE §3.11), and a
+    // run that left that alone would append to the log of whoever started the suite.
+    expect(process.env.XDG_DATA_HOME).toBe(root)
+    expect(logDirectory()).toBe(join(root, "opencode", "log"))
 
     // A spawned child reads the environment it is given, and every child this suite
     // starts is given this process's own. (Bun passes its startup snapshot when `env` is

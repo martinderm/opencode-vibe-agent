@@ -7,6 +7,7 @@
 // not merely that an error part was emitted.
 
 import { describe, expect, test } from "bun:test"
+import { readFileSync } from "node:fs"
 import type { LanguageModelV3Prompt, LanguageModelV3StreamPart } from "@ai-sdk/provider"
 import { Model } from "@opencode/plugin/effect"
 import { Effect, Fiber } from "effect"
@@ -24,6 +25,9 @@ import {
   commandText,
 } from "../src/config.ts"
 import {
+  applyBranchEvent,
+  BRANCH_EVENTS,
+  branchEvent,
   catalogEmptyLine,
   catalogPublishLine,
   catalogueFromCache,
@@ -398,7 +402,7 @@ describe("a failed discovery reports itself", () => {
       },
     }
     expect(discoveryFailureLog(error, false)).toBe(
-      "[vibe-agent] discovery.failed the child refused its scratch directory",
+      "discovery.failed the child refused its scratch directory",
     )
   })
 
@@ -406,7 +410,7 @@ describe("a failed discovery reports itself", () => {
     // `String()` cannot convert a null-prototype object, so the specific line throws
     // and the fallback's own `sanitize` decides what is printable.
     const line = discoveryFailureLog(Object.create(null), false)
-    expect(line).toBe("[vibe-agent] discovery.failed unprintable value")
+    expect(line).toBe("discovery.failed unprintable value")
   })
 
   test("the log line is the specific line when one is named", () => {
@@ -423,7 +427,7 @@ describe("a failed discovery reports itself", () => {
   test.each(["", "   ", "\t\n"])("a reason of %p is unreadable, so the line still says the failure", (message) => {
     // `new Error("")` used to produce `discovery.failed ` with nothing after it: a line
     // that names no reason is as invisible as no line at all.
-    expect(discoveryFailureLog(new Error(message), false)).toBe("[vibe-agent] discovery.failed no reason reported")
+    expect(discoveryFailureLog(new Error(message), false)).toBe("discovery.failed no reason reported")
   })
 })
 
@@ -432,21 +436,21 @@ describe("a refresh reports what it published", () => {
     // Activation cannot know this: at activation the only condition is "no cache yet",
     // which is the ordinary first start. The refresh is where an empty catalogue is known.
     expect(catalogEmptyLine()).toBe(
-      "[vibe-agent] catalog.empty discovery returned no models; the provider keeps the model list it had",
+      "catalog.empty discovery returned no models; the provider keeps the model list it had",
     )
   })
 
   test("a catalogue that could not be published carries its reason", () => {
     expect(catalogPublishLine(new Error("the storage rejected the write"))).toBe(
-      "[vibe-agent] catalog.failed the storage rejected the write",
+      "catalog.failed the storage rejected the write",
     )
   })
 
   test("the publish line is bounded and sanitised like every other note", () => {
     const line = catalogPublishLine("the storage rejected the write ".repeat(40))
-    expect(line.length).toBe("[vibe-agent] catalog.failed ".length + 401)
+    expect(line.length).toBe("catalog.failed ".length + 401)
     expect(line.endsWith("…")).toBe(true)
-    expect(catalogPublishLine(Object.create(null))).toBe("[vibe-agent] catalog.failed unprintable value")
+    expect(catalogPublishLine(Object.create(null))).toBe("catalog.failed unprintable value")
   })
 })
 
@@ -555,6 +559,18 @@ describe("the catalogue cache", () => {
     expect(served?.fetched).toBe(1_700_000_000_000)
   })
 
+  test("a row written under a withdrawn shape is not served", () => {
+    // 6 published a rate on every entry and 7 an output cap; both were withdrawn before
+    // release, so neither shape is one this build can vouch for — nor is 5, which this build
+    // is not either. Each is re-discovered rather than served, so a row a withdrawn build
+    // wrote cannot keep publishing its shape for six hours (§3.7).
+    const row = rowFor(RUNTIME)
+    expect(catalogueFromCache({ ...row, v: 7 }, RUNTIME)).toBeUndefined()
+    expect(catalogueFromCache({ ...row, v: 6 }, RUNTIME)).toBeUndefined()
+    expect(catalogueFromCache({ ...row, v: 5 }, RUNTIME)).toBeUndefined()
+    expect(catalogueFromCache(row, RUNTIME)).toBeDefined()
+  })
+
   test("a row from another binary is not served", () => {
     // A user who points `binary` at a second install gets that install's catalogue, not the
     // one an earlier runtime discovered: its models and effort levels are its own (§3.7).
@@ -614,6 +630,19 @@ describe("the containment choice reaches discovery", () => {
     // not turn into the absence of the key, because `discoveryInput` is the one place
     // the choice is written down for a test to read.
     expect(chosen.containment).toBe("job")
+  })
+
+  test("the refresh passes the mode it resolved, rather than naming one at the call", () => {
+    // `discoveryInput` obeying its argument is only half the rule; the other half is the call
+    // site, and a refresh that hard-coded `"job"` there would still pass every case above and
+    // still spawn a contained child for an operator who chose `taskkill`. The call sits inside
+    // an activation effect that needs a runtime and a host context to run, so what is read here
+    // is the call itself: the argument list, normalized, and nothing about how it is formatted.
+    const source = readFileSync(new URL("../src/plugin.ts", import.meta.url), "utf8")
+    const call = /discover\(\s*discoveryInput\(\{([^}]*)\}/.exec(source)
+    expect(call).not.toBeNull()
+    const passed = (call?.[1] ?? "").split(",").map((part) => part.trim()).filter((part) => part.length > 0)
+    expect(passed).toEqual(["binary: runtime.binary", "args", "containment", "env", "signal: discovery.signal"])
   })
 })
 
@@ -719,6 +748,108 @@ describe("the inbox subscription", () => {
       "session.inbox.delivery.changed",
       "session.inbox.cancelled",
     ])
+  })
+})
+
+describe("the branch event wiring", () => {
+  test("the subscription reads exactly the four host branch events", () => {
+    expect([...BRANCH_EVENTS]).toEqual([
+      "session.forked",
+      "session.revert.staged",
+      "session.revert.cleared",
+      "session.revert.committed",
+    ])
+  })
+
+  test("a fork is accepted only with a known edge and string ids", () => {
+    const data = {
+      sessionID: "child",
+      parentID: "parent",
+      boundary: { type: "through", messageID: "m2" },
+    }
+    expect(branchEvent({ type: "session.forked", data })).toEqual({
+      kind: "fork",
+      sessionID: "child",
+      parentID: "parent",
+      boundary: { type: "through", messageID: "m2" },
+    })
+    // `before` is the other edge Vibe's fork cursor can name.
+    expect(
+      branchEvent({ type: "session.forked", data: { ...data, boundary: { type: "before", messageID: "m2" } } }),
+    ).toMatchObject({ kind: "fork", boundary: { type: "before", messageID: "m2" } })
+
+    for (const broken of [
+      { ...data, boundary: { type: "after", messageID: "m2" } },
+      { ...data, boundary: { type: "through", messageID: 2 } },
+      { ...data, parentID: undefined },
+      { ...data, sessionID: undefined },
+    ]) {
+      expect(branchEvent({ type: "session.forked", data: broken })).toBeUndefined()
+    }
+  })
+
+  test("a staged revert reads only the revert payload's message id", () => {
+    expect(
+      branchEvent({
+        type: "session.revert.staged",
+        data: { sessionID: "s", to: "top-level-is-ignored", revert: { messageID: "m2" } },
+      }),
+    ).toEqual({ kind: "revert-staged", sessionID: "s", to: "m2" })
+    expect(
+      branchEvent({ type: "session.revert.staged", data: { sessionID: "s", revert: { messageID: 2 } } }),
+    ).toBeUndefined()
+  })
+
+  test("a committed revert reads `to`; a cleared revert names no boundary", () => {
+    expect(branchEvent({ type: "session.revert.committed", data: { sessionID: "s", to: "m2" } })).toEqual({
+      kind: "revert-committed",
+      sessionID: "s",
+      to: "m2",
+    })
+    expect(branchEvent({ type: "session.revert.committed", data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent({ type: "session.revert.cleared", data: { sessionID: "s", to: "ignored" } })).toEqual({
+      kind: "revert-cleared",
+      sessionID: "s",
+    })
+  })
+
+  test("a host event reaches the registry as the one call it asks for", async () => {
+    const calls: string[] = []
+    const sessions = {
+      forked: async (input: { sessionID: string; parentID: string; boundary: { type: string; messageID: string } }) => {
+        calls.push(`fork ${input.parentID} ${input.boundary.type} ${input.boundary.messageID} -> ${input.sessionID}`)
+      },
+      revertStaged: (input: { sessionID: string; to: string }) => {
+        calls.push(`staged ${input.sessionID} ${input.to}`)
+      },
+      revertCleared: (sessionID: string) => {
+        calls.push(`cleared ${sessionID}`)
+      },
+      reverted: async (input: { sessionID: string; to: string }) => {
+        calls.push(`revert ${input.sessionID} ${input.to}`)
+      },
+    }
+
+    await applyBranchEvent(sessions, {
+      type: "session.forked",
+      data: { sessionID: "child", parentID: "parent", boundary: { type: "before", messageID: "m3" } },
+    })
+    await applyBranchEvent(sessions, { type: "session.revert.staged", data: { sessionID: "s", revert: { messageID: "m2" } } })
+    await applyBranchEvent(sessions, { type: "session.revert.cleared", data: { sessionID: "s" } })
+    await applyBranchEvent(sessions, { type: "session.revert.committed", data: { sessionID: "s", to: "m2" } })
+    // A payload the decode refuses reaches nothing, and an unknown event type is not
+    // forwarded either: the registry only ever sees an action it can name.
+    await applyBranchEvent(sessions, { type: "session.forked", data: { sessionID: "child" } })
+    await applyBranchEvent(sessions, { type: "session.idle", data: { sessionID: "s" } })
+
+    expect(calls).toEqual(["fork parent before m3 -> child", "staged s m2", "cleared s", "revert s m2"])
+  })
+
+  test("anything else is ignored instead of guessed", () => {
+    expect(branchEvent({ type: "session.idle", data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent({ type: "session.forked" })).toBeUndefined()
+    expect(branchEvent({ data: { sessionID: "s" } })).toBeUndefined()
+    expect(branchEvent(undefined)).toBeUndefined()
   })
 })
 

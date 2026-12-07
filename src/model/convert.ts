@@ -75,6 +75,13 @@ export const EMPTY_USAGE: LanguageModelV3Usage = {
   outputTokens: { total: undefined, text: undefined, reasoning: undefined },
 }
 
+/**
+ * An ACP session update as it arrives on the wire: the counters below, and everything else the
+ * runtime sends. Named once, so the readers of one wire shape state the same type and an update
+ * is never re-described at each call site.
+ */
+type Update = Record<string, unknown>
+
 /** The counters Vibe reports, cumulative per session when unmodified. */
 export interface Counts {
   readonly input?: number
@@ -203,7 +210,7 @@ export function countsFromResponse(value: unknown): Counts | undefined {
 }
 
 /** A `usage_update` notification, whose `_meta` carries the cumulative counters (P2). */
-export function countsFromUpdate(update: Record<string, unknown>): Counts | undefined {
+export function countsFromUpdate(update: Update): Counts | undefined {
   const meta = (update._meta ?? {}) as Record<string, unknown>
   const counts = counted(
     ["input", meta.promptTokens],
@@ -223,7 +230,7 @@ export function countsFromUpdate(update: Record<string, unknown>): Counts | unde
  * `0` is Vibe reporting no measured call — `_snapshot_stats` maps an unmeasured
  * context to zero — so it is not an empty context and never anchors a split.
  */
-export function contextFromUpdate(update: Record<string, unknown>): number | undefined {
+export function contextFromUpdate(update: Update): number | undefined {
   const used = number(update.used)
   return used === undefined || used === 0 ? undefined : used
 }

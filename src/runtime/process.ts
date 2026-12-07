@@ -37,14 +37,16 @@ const POLL_MS = 25
 /**
  * The floor under the wait for an exit that was already requested.
  *
- * `teardownMs` is a nominal bound: the stdin grace wait spends it first, so a retry can
- * start with a budget of zero. Observing an exit that a `taskkill` has already been
- * asked for costs one bounded wait, and a zero remaining budget can only produce a false
- * negative there: an unconfirmed teardown that keeps the registration and leaves the
- * child counted as running. 250 ms is chosen as a round window well inside the 10 s
- * production budget, not from a measurement of Windows' scheduling latency — the
- * observation is a single event delivery, and the floor only has to outlast it. Cost:
- * the job-less teardown may add up to two of these windows to its nominal bound.
+ * `teardownMs` is a nominal bound: the stdin grace wait spends it first, so the `taskkill`
+ * step inside one teardown can start with a budget of zero. Observing an exit that a
+ * `taskkill` has already been asked for costs one bounded wait, and a zero remainder can
+ * only produce a false negative there: an unconfirmed teardown that keeps the
+ * registration and leaves the child counted as running. Production does not reach it —
+ * the 2 s grace sits inside the 10 s budget, so only a `teardownMs` below the grace
+ * leaves a remainder that small. 250 ms is a round window well inside the production
+ * budget, not a measurement of Windows' scheduling latency: the observation is a single
+ * event delivery, and the floor only has to outlast it. Cost: the job-less teardown may
+ * add up to two of these windows to its nominal bound.
  */
 const EXIT_OBSERVATION_MS = 250
 
@@ -74,6 +76,13 @@ interface Registration {
   teardown?: Promise<Teardown>
 }
 
+// Both keys keep the spelling they were introduced with — `opencode.vibe-agent.…`, from before
+// the plugin id became `opencode-vibe-agent` — because they name globals, not this package. A
+// hot re-import loads this module again in the same process and must find the registry the
+// previous activation wrote: renaming a key would leave it with an empty map and every live
+// child unowned — the exit hook, a second `Sessions` and `stopAll` all read these. A key is not
+// a name anyone resolves; it is the identity a re-import has to land on, so it does not move
+// with the plugin id.
 const REGISTRY = Symbol.for("opencode.vibe-agent.children")
 type Registry = Map<ChildProcess, Registration>
 const registry: Registry = ((Object(globalThis) as Record<symbol, unknown>)[REGISTRY] ??= new Map()) as Registry
@@ -183,14 +192,15 @@ export async function settles(value: Promise<unknown>, ms: number): Promise<bool
 }
 
 /**
- * The window the job-less teardown waits for an exit it has already requested: the
- * remaining budget, floored at `EXIT_OBSERVATION_MS` so a spent budget cannot turn a
- * delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
- * what an unproven teardown leaves behind). Exported as the seam the wiring test drives
- * with a value that resolves after a known delay, so the floor is proven without a
- * child process or the scheduler that ends one.
+ * The window every teardown in this file waits for an exit it has already requested: the remaining
+ * budget, floored at `EXIT_OBSERVATION_MS` so a remainder too small to carry one event delivery
+ * cannot turn a delivered exit into a false negative (`teardownRemainder` in `catalog.ts` describes
+ * what an unproven teardown leaves behind). Both `observeTaskkillExit` and `observeGroupExit` apply
+ * it themselves and are the seams the wiring tests drive, with a child-shaped object and a value
+ * that resolves after a known delay, so the floor is proven without a child process or the
+ * scheduler that ends one.
  */
-export function exitObservationMs(remaining: number): number {
+function exitObservationMs(remaining: number): number {
   return Math.max(remaining, EXIT_OBSERVATION_MS)
 }
 
@@ -338,19 +348,41 @@ class Budget {
 }
 
 async function posix(child: ChildProcess, pid: number, budget: Budget): Promise<Teardown> {
+  // The child was spawned detached, so its pid is its process group id; the group is signalled
+  // even when the root itself already exited.
+  const result = await observeGroupExit(child, budget, pid, () => process.kill(-pid, "SIGKILL"))
+  if (result !== undefined) return result
+  killRoot(child)
+  return { confirmed: true, note: "the process group was already empty" }
+}
+
+/**
+ * The POSIX group teardown body.
+ *
+ * It takes the remaining budget as its one input and applies `exitObservationMs` to the wait it
+ * does, exactly as `observeTaskkillExit` does for a job-less Windows child: the group was
+ * signalled, so an exit already on its way must never be squeezed out of the observation window by
+ * a budget that is nearly spent. `signal` is the kill, injected so the wiring test drives this
+ * without a process group. `undefined` means the group was already empty — `process.kill` throws
+ * for a group with nothing left in it — and the caller keeps the registry, so a plain object
+ * passed here cannot disturb the real one.
+ */
+export async function observeGroupExit(
+  child: ExitingChild,
+  budget: { readonly left: number },
+  pid: number,
+  signal: () => void,
+): Promise<Teardown | undefined> {
   const exited = new Promise<void>((resolve) => {
     if (child.exitCode !== null || child.signalCode !== null) return resolve()
     child.once("exit", () => resolve())
   })
   try {
-    // The child was spawned detached, so its pid is its process group id; the
-    // group is signalled even when the root itself already exited.
-    process.kill(-pid, "SIGKILL")
+    signal()
   } catch {
-    killRoot(child)
-    return { confirmed: true, note: "the process group was already empty" }
+    return undefined
   }
-  if (!(await settles(exited, budget.left))) {
+  if (!(await settles(exited, exitObservationMs(budget.left)))) {
     return { confirmed: false, note: `the process group ${pid} did not report its exit` }
   }
   return { confirmed: true, note: "the process group was signalled" }

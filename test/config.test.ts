@@ -9,7 +9,16 @@
 
 import { describe, expect, test } from "bun:test"
 import { readFileSync } from "node:fs"
-import { CLIENT_INFO, CONTAINMENT_REFUSAL, PACKAGE_NAME, PRESTART_REFUSAL, isContainment, isPrestart } from "../src/config.ts"
+import {
+  CLIENT_INFO,
+  CONTAINMENT_REFUSAL,
+  PACKAGE_NAME,
+  PLUGIN_ID,
+  PRESTART_REFUSAL,
+  PROVIDER_ID,
+  isContainment,
+  isPrestart,
+} from "../src/config.ts"
 
 /** The manifest this package ships as, read independently of the plugin. */
 const MANIFEST = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8"))
@@ -23,6 +32,30 @@ describe("the client identity", () => {
   test("it reports the package name rather than a second literal", () => {
     expect(CLIENT_INFO.name).toBe(MANIFEST.name)
     expect(PACKAGE_NAME).toBe(MANIFEST.name)
+  })
+})
+
+describe("the plugin id", () => {
+  // The id a server plugin declares is the id of its GUI bundle too: the desktop app assigns
+  // the server's id to the window entry, and refuses an id that is `opencode` or nests under
+  // it (`packages/plugin/src/gui/host.ts`, `pluginIdAvailable` at v2.4.3, `id !== "opencode"
+  // && !id.startsWith("opencode.")`). `opencode.vibe-agent` therefore lost its GUI surface
+  // without a word: the host rejected the bundle and the window ran nothing.
+  test("it never claims OpenCode's own namespace", () => {
+    expect(PLUGIN_ID).not.toBe("opencode")
+    expect(PLUGIN_ID.startsWith("opencode.")).toBe(false)
+  })
+
+  test("it is the package's own name, so one identity names one thing", () => {
+    expect(PLUGIN_ID).toBe("opencode-vibe-agent")
+    expect(PLUGIN_ID).toBe(PACKAGE_NAME)
+  })
+
+  test("the provider is a separate identity, and the id change does not move it", () => {
+    // The provider id names persisted model selections and the `providerOptions` key the
+    // model reads back (§3.9); renaming the plugin must not renaming anything a user's
+    // session already names.
+    expect(PROVIDER_ID).toBe("vibe-agent")
   })
 })
 

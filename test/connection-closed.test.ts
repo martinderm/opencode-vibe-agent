@@ -16,7 +16,8 @@ import { conversation, driveTurn, harness, settleTurn, text, userPrompt, waitFor
 
 /** The connection one session's child publishes, which the SDK closes with a reason. */
 interface ChildConnection {
-  readonly connection: { close(reason?: Error): void }
+  /** The child this client holds: one tree, replaced only by a handshake that fell back. */
+  readonly tree: { readonly connection: { close(reason?: Error): void } }
 }
 
 /** The child one session's entry holds, as the registry keeps it. */
@@ -36,7 +37,7 @@ describe("a closed ACP connection", () => {
       expect(h.entries("start")).toHaveLength(1)
       expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(0)
 
-      childOf(h)?.connection.close(new Error("stream closed under it"))
+      childOf(h)?.tree.connection.close(new Error("stream closed under it"))
       // The retirement is the observable: the owner hears about the dead connection and
       // takes the child out of the entry, which is what makes the next turn spawn one.
       await waitFor(() => (h.events.some((event) => event.event === "child.exited") ? true : undefined))

@@ -253,6 +253,42 @@ describe("the runtime this build accepts", () => {
     }
   })
 
+  test("a configured path that cannot be used is named, with what refused it", async () => {
+    const dir = binDir()
+    try {
+      const missing = join(dir, "nope", "vibe-acp.exe")
+      const folder = join(dir, "a-directory")
+      mkdirSync(folder)
+      // The path the operator wrote is the one thing this refusal must not hide: a typo
+      // in `binary` used to read exactly like a machine with no runtime at all.
+      const cases: ReadonlyArray<{ readonly options: Parameters<typeof resolveRuntime>[0]; readonly error: string }> = [
+        {
+          options: { binary: missing, env: {}, home: tmpdir() },
+          error:
+            `vibe-agent: no \`vibe-acp\` runtime is usable: the path \`${missing}\` from the plugin option ` +
+            "`binary` does not exist, so no model can be served. Correct that path, or remove the option so " +
+            "`VIBE_ACP_PATH`, `PATH` and uv's install directory are searched. Install the official runtime and " +
+            "sign in: `uv tool install mistral-vibe`, then `vibe --setup`. This plugin never downloads it.",
+        },
+        {
+          options: { env: { VIBE_ACP_PATH: folder }, home: tmpdir() },
+          error:
+            `vibe-agent: no \`vibe-acp\` runtime is usable: the path \`${folder}\` from the \`VIBE_ACP_PATH\` ` +
+            "variable is not a file, so no model can be served. Correct that path, or unset the variable so " +
+            "`PATH` and uv's install directory are searched. Install the official runtime and sign in: " +
+            "`uv tool install mistral-vibe`, then `vibe --setup`. This plugin never downloads it.",
+        },
+      ]
+      for (const item of cases) {
+        const refused = failure(await resolveRuntime(item.options))
+        expect(refused.reason).toBe("missing")
+        expect(refused.error).toBe(item.error)
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
   test("a runtime at the floor resolves with its version", async () => {
     const dir = binDir()
     try {

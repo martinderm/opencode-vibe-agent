@@ -14,6 +14,15 @@
     { "name": "anti-slop", "specifier": "./tools/oxlint/anti-slop/index.ts" },
     { "name": "anti-slop-effect", "specifier": "./tools/oxlint/anti-slop/effect/index.ts" }
   ],
+  "overrides": [
+    {
+      // The desktop app evaluates this bundle as text, so it cannot import a parser: the Standard
+      // Schema validators it carries and the shape guard beside them are the boundary, and this
+      // rule cannot see through the `typeof` that does the parsing. Every other rule applies.
+      "files": ["src/*.cjs"],
+      "rules": { "anti-slop/no-runtime-typeof": "off" }
+    }
+  ],
   "rules": {
     "oxc/no-accumulating-spread": "warn",
     "anti-slop/no-array-filter-map": "warn",
