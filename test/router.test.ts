@@ -50,3 +50,39 @@ describe("the generation router", () => {
     retire("generation-d", first)
   })
 })
+
+// A reload replaces this module while the process — and the model the host cached from the
+// generation before — stay alive, so what one instance registered has to be what the next one
+// resolves (ARCHITECTURE §3.8). Bun keys a module by its whole specifier, query included, so a
+// second import is the second module instance a re-import produces.
+describe("the generation router across a reload", () => {
+  /** The specifier as a value, so nothing here resolves it as a path at type check time. */
+  const RELOADED = "../src/runtime/router.ts?reload=1"
+
+  /** The module as the next load of it sees it: another instance, the same process. */
+  async function reloaded(): Promise<typeof import("../src/runtime/router.ts")> {
+    return import(RELOADED)
+  }
+
+  test("a generation registered before the reload resolves through the instance after it", async () => {
+    const next = await reloaded()
+    // Without two instances this case proves nothing about a reload.
+    expect(next.register).not.toBe(register)
+
+    const before = runtime()
+    register("generation-reload", before)
+    expect(next.resolve("generation-reload")).toBe(before)
+
+    // And the other way round: one registry, whichever instance wrote the entry.
+    const after = runtime()
+    next.register("generation-reload-back", after)
+    expect(resolve("generation-reload-back")).toBe(after)
+
+    // A retirement made by the newer instance is a retirement of that one registry, and a
+    // generation nobody registered is still refused by both.
+    next.retire("generation-reload", before)
+    expect(resolve("generation-reload")).toBeUndefined()
+    expect(next.resolve("generation-unknown")).toBeUndefined()
+    retire("generation-reload-back", after)
+  })
+})

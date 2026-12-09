@@ -9,10 +9,24 @@
 // This is a router, not a shared runtime: each generation still owns its children,
 // its permissions and its storage. An entry is per location because every location
 // activates its own generation, and the id is the only thing two of them share.
+//
+// The map lives on the process, not on this module. The reload that replaces this
+// module is the case the router exists for, and a module-level map would come back
+// empty in the instance that replaced it: the generation that is still serving would
+// answer no request, and every cached model would be refused for having no live
+// generation behind it. The key is a `Symbol.for`, so the load after this one lands
+// on the same entry, beside the child and settled registries `process.ts` keeps.
 
 import type { Sessions } from "../acp/sessions.ts"
 
-const generations = new Map<string, Sessions>()
+/** The key a re-import has to land on. It names a global, not this package (§3.8). */
+const GENERATIONS = Symbol.for("opencode.vibe-agent.generations")
+type Generations = Map<string, Sessions>
+// SAFETY: `Object(globalThis)` erases the declared type of the global object. The only property
+// read through it is this module's own symbol key, which nothing else can name, and the value
+// written there is the map this statement builds: an absent entry is the first load.
+const generations: Generations = ((Object(globalThis) as Record<symbol, Generations | undefined>)[GENERATIONS] ??=
+  new Map())
 
 /** Records the runtime of one activation. A re-registered id belongs to the newest. */
 export function register(id: string, sessions: Sessions): void {

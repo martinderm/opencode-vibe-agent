@@ -215,16 +215,46 @@ describe("a session with nothing to do", () => {
     await h.dispose()
   })
 
-  test("a spare nobody adopted is not a session's child, so no clock reaches it", async () => {
-    // `prestart` keeps one child ahead of the sessions it serves. It has no entry, so the
-    // idle predicate never sees it, and a retirement must not end what no session owns.
-    const h = harness({ turns: [] }, { idleTimeoutMs: 150 })
+  test("a spare nobody adopted is retired once the idle timeout passes, and the next turn there still runs", async () => {
+    // `prestart` keeps one child ahead of the sessions it serves. It belongs to no entry, so the
+    // clock it sits on is the spare's own; without one, an app with many activated locations
+    // keeps one idle `vibe-acp` per location for as long as it runs.
+    const h = harness({ turns: [[{ text: "one" }]] }, { idleTimeoutMs: 150 })
     h.sessions.warm(h.cwd)
+    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
     expect(running()).toBe(1)
-    // Two clocks' worth of nothing at all: the spare is the registry's, not an entry's.
-    await survivesPause(h)
+
+    expect(await waitFor(() => (running() === 0 ? true : undefined), WAIT)).toBe(true)
+    // The spare's retirement is its own note: no session existed to have an idle clock.
+    expect(h.events.some((entry) => entry.event === "child.spare-idle-retired")).toBe(true)
+    expect(retired(h)).toBe(false)
+    expect(h.events.some((entry) => entry.event === "teardown.unconfirmed")).toBe(false)
+
+    // The location is not left without a runtime: the next turn spawns its own child there.
+    const result = await h.settle({ prompt: userPrompt("one") })
+    expect(result.error).toBeUndefined()
+    expect(text(result.parts)).toBe("one")
+    expect(started(h)).toBe(2)
     await h.dispose()
-    expect(running()).toBe(0)
+  })
+
+  test("a spare a turn adopts is never the spare's clock to end", async () => {
+    const h = harness({ turns: [[{ text: "a" }, { afterMs: 500 }, { text: "b" }]] }, { idleTimeoutMs: 150 })
+    h.sessions.warm(h.cwd)
+    expect(await waitFor(() => h.entries("start")[0])).toBeDefined()
+
+    // The turn runs on the warmed child, and outlives the clock that child arrived with.
+    const live = h.driveLive({ prompt: userPrompt("one") })
+    await waitFor(() => (h.prompts().length === 1 ? true : undefined), WAIT)
+    await pause(400)
+    const settled = await live.done
+    expect(settled.error).toBeUndefined()
+    expect(text(live.parts)).toBe("ab")
+    // A clock left armed on the adopted child would have ended it mid-turn, and the session
+    // would have spawned a second one to finish.
+    expect(h.events.filter((entry) => entry.event === "child.adopted")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "child.started")).toHaveLength(0)
+    await h.dispose()
   })
 
   test("a timeout of 0 never retires anything", async () => {

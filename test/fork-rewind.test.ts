@@ -34,6 +34,71 @@ function journal(...items: ReadonlyArray<UserItem>) {
   return conversation(...items.map((item) => (isMessage(item) ? item.text : item)))
 }
 
+/** A message the host showed that is not a user message: the answer that ends a turn. */
+interface AnswerItem {
+  readonly answer: string
+}
+
+const isAnswer: (value: UserItem | AnswerItem) => value is AnswerItem = Schema.is(
+  Schema.Struct({ answer: Schema.String }),
+)
+
+/**
+ * The context hook as OpenCode builds it: the user messages a case names, with the answers
+ * the host stored after them. A branch boundary may name either — the message that ends a
+ * turn is an answer — and both roles reach `observeContext` here (§3.4).
+ */
+function thread(...items: ReadonlyArray<UserItem | AnswerItem>) {
+  const shown: Array<{
+    id: string
+    role: "user" | "assistant"
+    content: ReadonlyArray<{ readonly type: "text"; readonly text: string }>
+  }> = []
+  let position = 0
+  for (const item of items) {
+    if (isAnswer(item)) {
+      shown.push({ id: item.answer, role: "assistant", content: [{ type: "text", text: "answer" }] })
+      continue
+    }
+    position += 1
+    const named = isMessage(item) ? item : { id: `m${position}`, text: item }
+    shown.push({ id: named.id, role: "user", content: [{ type: "text", text: named.text }] })
+  }
+  return shown
+}
+
+/** A parent with two delivered turns: two journal entries, and a context of two messages. */
+async function boundaryParent() {
+  const h = scripted(3)
+  await say(h, "session-1", "one")
+  await say(h, "session-1", "one", "two")
+  return h
+}
+
+/**
+ * Boundaries that name a message which is not a user message, against a parent whose journal
+ * is `u1` then `u2`. `entry` is the Vibe entry the fork must start at, or none when no prompt
+ * edge answers the boundary.
+ */
+const PLACEMENTS: ReadonlyArray<
+  readonly [
+    what: string,
+    boundary: { readonly type: "before" | "through"; readonly messageID: string },
+    entry: string | undefined,
+  ]
+> = [
+  ["through the answer that ends the last turn", { type: "through", messageID: "a2" }, "u2"],
+  ["through an answer between two prompts", { type: "through", messageID: "a1" }, "u1"],
+  ["before the answer that ends the last turn", { type: "before", messageID: "a2" }, "u2"],
+  ["through an id the context hook never showed", { type: "through", messageID: "a9" }, undefined],
+]
+
+/** Rewinds that name an answer: the entry Vibe must remove, or none when nothing follows it. */
+const REWINDS: ReadonlyArray<readonly [what: string, to: string, entry: string | undefined]> = [
+  ["the answer between two prompts", "a1", "u2"],
+  ["the answer that ends the last turn", "a2", undefined],
+]
+
 /** The fake's journal ids are allocated by its own counter: u1, u2, ... */
 function received(h: ReturnType<typeof harness>, method: string) {
   return h.entries("recv").filter((entry) => entry.method === method)
@@ -706,6 +771,74 @@ describe("native branch", () => {
     expect(received(h, "session/load")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("three")
     expect(h.prompts().at(-1)).not.toContain("one")
+    expect(text(parts)).toBe("c")
+    await h.dispose()
+  })
+
+  test.each(PLACEMENTS)("a boundary that names an answer cuts at the prompt edge %s", async (_what, boundary, entry) => {
+    const h = await boundaryParent()
+    // The host shows the answers it stored as well as the user's own messages, and the
+    // boundary is one of them.
+    h.sessions.observeContext("session-1", thread("one", { answer: "a1" }, "two", { answer: "a2" }))
+
+    if (entry === undefined) {
+      await requestFork(h, boundary)
+      expect(received(h, "session/fork")).toHaveLength(0)
+      // An id the snapshot never held names nothing: the lineage seed stays the fallback.
+      expect(h.events.find((event) => event.event === "session.fork.skipped")?.data?.reason).toBe("boundary absent")
+      await h.dispose()
+      return
+    }
+
+    await requestFork(h, boundary)
+    const sent = received(h, "session/fork")[0]
+    expect(sent?.messageId).toBe(entry)
+    expect(sent?._meta).toEqual({ messageId: entry })
+    await h.dispose()
+  })
+
+  test.each(REWINDS)("a rewind to %s keeps the turn that answer ended", async (_what, to, entry) => {
+    const h = await boundaryParent()
+    h.sessions.observeContext("session-1", thread("one", { answer: "a1" }, "two", { answer: "a2" }))
+    await h.sessions.reverted({ sessionID: "session-1", to })
+
+    if (entry === undefined) {
+      // Nothing follows that turn, so no prompt can be removed: the next request seeds
+      // rather than cutting a message the host still shows.
+      expect(received(h, "_rewind/to")).toHaveLength(0)
+      seededInstead(h, await say(h, "session-1", "one", "two"))
+      await h.dispose()
+      return
+    }
+
+    expect(received(h, "_rewind/to")[0]?.messageId).toBe(entry)
+    expect(received(h, "_rewind/to")[0]?.restoreFiles).toBe(false)
+    // The turn the answer ended stays in Vibe, so only the replacement message is sent.
+    editedInPlace(h, await say(h, "session-1", "one", { id: "m2b", text: "two edited" }))
+    await h.dispose()
+  })
+
+  test("a fork through the foreign answer that ends the last turn keeps it delivered", async () => {
+    const { history, h } = await mixedParent(3)
+    await say(h, "session-1", "one", "two")
+    // The catch-up packed the other provider's answer with the user's message into one entry,
+    // and the answer to that prompt ends the visible history: that answer is the boundary.
+    history.push(answered("a3", VIBE, "b"))
+    h.sessions.observeContext(
+      "session-1",
+      thread("one", { answer: "a1" }, { answer: "a2" }, "two", { answer: "a3" }),
+    )
+
+    await requestFork(h, { type: "through", messageID: "a3" })
+    expect(received(h, "session/fork")[0]?.messageId).toBe("u2")
+
+    const parts = await say(h, "session-2", "one", "two", "three")
+    noFreshSession(h)
+    // The copied entry carried that provider's answer, so the child holds it already and its
+    // first prompt is the new message alone (§3.4).
+    expect(h.prompts().at(-1)).toBe("<user>\nthree\n</user>")
+    // SAFETY: the row the child's first turn wrote, read back by shape (§3.1).
+    expect((h.storage.values.get("session/session-2") as StoredRow | undefined)?.foreign).toEqual(["a2"])
     expect(text(parts)).toBe("c")
     await h.dispose()
   })
