@@ -26,7 +26,7 @@ policy of its own.
 
 ## Requirements
 
-- **OpenCode V2**, built against `@opencode/plugin` 2.4.2 and the AI SDK `LanguageModelV3` interface.
+- **OpenCode V2**, built against `@opencode/plugin` 2.5.1 and the AI SDK `LanguageModelV3` interface.
 - **The official `vibe-acp` runtime, 3.2.0 or newer**, installed and signed in. The plugin never downloads it. A missing
   or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`

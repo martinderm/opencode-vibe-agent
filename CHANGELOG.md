@@ -4,6 +4,14 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- Built against `@opencode/plugin` 2.5.1 in place of 2.4.2, which brings `@opencode/client`, `@opencode/schema` and
+  `@opencode/protocol` 2.5.1, and against `@ai-sdk/provider` 3.0.19 in place of 3.0.8, the version that plugin depends
+  on. The registration, discovery and `LanguageModelV3` interfaces this package uses are unchanged by the step.
+
 ## [0.4.2] — 2026-12-09
 
 ### Added
