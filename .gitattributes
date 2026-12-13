@@ -1,0 +1,7 @@
+# Every text file is stored and checked out with LF, whatever `core.autocrlf` says on the
+# machine doing it, so a tarball packed on Windows is the bytes CI packs from the same commit.
+* text=auto eol=lf
+
+# Assets are never converted, and never diffed as text.
+*.gif binary
+*.webp binary
