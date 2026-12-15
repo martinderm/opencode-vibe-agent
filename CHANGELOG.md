@@ -12,6 +12,54 @@ All notable changes to this project are documented here. The format follows
   `@opencode/protocol` 2.5.1, and against `@ai-sdk/provider` 3.0.19 in place of 3.0.8, the version that plugin depends
   on. The registration, discovery and `LanguageModelV3` interfaces this package uses are unchanged by the step.
 
+## [0.4.4] — 2026-12-15
+
+### Fixed
+
+- **A Vibe install missing `cryptography.exceptions` is named at activation.** Vibe's MCP client imports that module;
+  when it is absent, every MCP server is isolated, including this plugin's host-tool bridge, while Vibe's own turns
+  still run. The plugin now probes the interpreter its launcher names and raises one `error` notice with the reinstall
+  command, instead of leaving a session without tools and no explanation. The probe is bounded; a missing interpreter,
+  a timeout or an unrelated failure stays silent, so it cannot warn about the wrong thing.
+
+- **A Vibe sub-agent's tool ask reaches OpenCode.** Vibe does not stream a sub-agent's tool calls, so the permission
+  request is the only place the invocation appears. The relay used to require a streamed announcement and refused the
+  ask, which surfaced as `tool_denied` inside `agents.spawn`. It now maps the `rawInput` and `_meta.tool_name` on the
+  request once the session check passes; an ask with neither is still refused.
+
+## [0.4.3] — 2026-12-15
+
+### Added
+
+- **OpenCode's "Allow always" now works on a relayed Vibe permission ask.** The host only shows that answer, and only
+  persists anything for it, when the request carries a non-empty `save`; the relay sent none, so every repeated ask —
+  the same shell command, the same outside-directory read, the same unmapped Vibe tool — was a new prompt and the only
+  workaround was a hand-written `permissions` rule. Each assertion now carries the check's own resources as `save`, so
+  "always" writes the project rule the prompt shows: a resource holding a rule wildcard (`*` or `?`) saves nothing and
+  offers no "always", because persisting it would grant more than the prompt named — the host takes the same position
+  for a shell command it cannot analyze — while an `external_directory` glob is saved as that glob. The answer to Vibe
+  is unchanged: still the unique `allow_once`, so an approval never rewrites `~/.vibe/config.toml`.
+
+- **OpenCode's checkpoint now carries Vibe's own compaction summary.** The provider-scoped `compaction` hook sends
+  Vibe's `/compact` in the existing session and reads the summary from the completed tool call whose `toolCallId` matches
+  its start update, so OpenCode stores that summary and no compaction model call is made. `agents.compaction.model`
+  stays unnecessary. A child the idle timeout retired is reopened through the normal `session/load` path and compacted,
+  and an interrupted hook sends `session/cancel` and answers deterministically instead of leaving Vibe compacting for a
+  caller that is gone; a child that ignores the cancel is retired after the containment bound, so the session queue is
+  released. OpenCode's background precompute also runs this hook; while that checkpoint is still held and the request
+  still opens with the history it covered, a later request reuses the summary — extended with its newer asks — rather
+  than compacting a Vibe history that is already compacted. A turn that delivered newer history gets its own compaction,
+  and a request whose history the host replaced with the checkpoint is answered from its own text. A live turn, a failed
+  `/compact` and an empty answer keep the deterministic fallback, and each says what happened without reporting an empty
+  summary. A checkpoint the hook served is not compacted a second time at the next turn.
+
+### Changed
+
+- **The runtime floor is `vibe-acp` 3.2.2.** 3.2.0 and 3.2.1 finish `/compact` with a length-only detail, so they can no
+  longer serve OpenCode's checkpoint from Vibe's summary. They resolve as outdated through the existing placeholder
+  model (`vibe-agent/vibe-outdated`), whose reply names `uv tool upgrade mistral-vibe`; activation still succeeds and
+  the rest of the plugin is unchanged.
+
 ## [0.4.2] — 2026-12-09
 
 ### Added

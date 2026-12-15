@@ -5,8 +5,8 @@
 // plugin build that follows the POC contract (env surface POC_*, file mailbox,
 // plugin.log/acp-frames under <POC_BRIDGE_ROOT>/logs/<POC_BRIDGE_RUN>).
 //
-// The mode that materialized a 3.1.5 vibe-acp from a cached python venv is retired: 0.2.0
-// requires vibe-acp 3.2.0 or newer, so a 3.1.5 compatibility smoke tests a runtime this
+// The mode that materialized a 3.1.5 vibe-acp from a cached python venv is retired: this build
+// requires vibe-acp 3.2.2 or newer, so a 3.1.5 compatibility smoke tests a runtime this
 // release refuses. Pass --vibe-acp to choose the binary; nothing here downloads or builds one.
 //
 // No live model ever runs: the child provider is the plugin's scripted one, the rig's stub MCP

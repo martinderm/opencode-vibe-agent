@@ -27,10 +27,12 @@ policy of its own.
 ## Requirements
 
 - **OpenCode V2**, built against `@opencode/plugin` 2.5.1 and the AI SDK `LanguageModelV3` interface.
-- **The official `vibe-acp` runtime, 3.2.0 or newer**, installed and signed in. The plugin never downloads it. A missing
+- **The official `vibe-acp` runtime, 3.2.2 or newer**, installed and signed in. The plugin never downloads it. A missing
   or older runtime does not fail activation: the provider registers one placeholder model (`vibe-not-installed` /
   `vibe-outdated`) whose reply is the command that fixes it. Keep this install your own: `uv tool install mistral-vibe`
   puts `vibe-acp` in `~/.local/bin`, and another application's managed copy is upgraded on that application's schedule.
+  Vibe's compaction summary, which OpenCode's checkpoint carries, crossed ACP in
+  [v3.2.2](https://github.com/mistralai/mistral-vibe/releases/tag/v3.2.2).
 - **A Vibe subscription** — see [Sign in](#sign-in-once). The plugin follows the account's own pay-as-you-go setting:
   usage past the allowance is billed to the top-up when it is on, and refused by Mistral when it is off.
 - **Bun**, or a host that loads plugins under Node: the package is plain TypeScript that Node's strip-only mode
@@ -47,7 +49,7 @@ opencode plugin add opencode-vibe-agent
 ```
 
 The command installs the package from npm and adds it to your global OpenCode configuration. To pin a release, name it:
-`opencode plugin add opencode-vibe-agent@0.4.2`.
+`opencode plugin add opencode-vibe-agent@0.4.4`.
 
 To edit the configuration by hand instead, add the package to OpenCode's plugin list. Put it in
 `~/.config/opencode/opencode.json` for every project, or in `opencode.json` at the root of one project:
@@ -73,7 +75,7 @@ To stay on one release, pin the version in the specifier — OpenCode installs e
 
 ```json
 {
-  "plugins": ["opencode-vibe-agent@0.4.2"]
+  "plugins": ["opencode-vibe-agent@0.4.4"]
 }
 ```
 
@@ -87,7 +89,7 @@ restart. The provider appears as **Vibe Agent** (`vibe-agent`).
 | `binary` | absolute path | The `vibe-acp` executable. Must be an absolute path to an existing file; anything else is treated as no runtime found. |
 | `args` | string array | Extra arguments for `vibe-acp`. Must be a list of strings; anything else is treated as no runtime found. |
 | `prestart` | boolean | On by default. Starts one `vibe-acp` at activation and completes its handshake, so a session's first message does not wait for the runtime to boot. See below, including what it costs. |
-| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.0 floor and the `thought_level` lookup apply either way. See below. |
+| `hostTools` | string array, or `null` | On by default, and by default it exposes whatever tools OpenCode passes the provider, minus the ones Vibe already has (`bash`, `shell`, `read`, `write`, `edit`, `patch`, `multiedit`, `apply_patch`, `grep`, `glob`, `list`, `webfetch`, `websearch`, `task`). An explicit array is an allowlist by name. `[]` or `null` turns off the bridge and only the bridge: no bridge process, no MCP server, no host-tool hooks. The AGENTS.md de-dup, the 3.2.2 floor and the `thought_level` lookup apply either way. See below. |
 | `bridgeBinary` | absolute path | The JavaScript runtime that runs the private host-tool bridge. Must be an absolute path to an existing file — anything else fails activation. Defaults to `node` on `PATH`; with no runtime at all the bridge is disabled with a `hostTools.disabled` log line and everything else keeps working. |
 | `containment` | `"job"`, or `"taskkill"` | Read from [`vibe-agent.json`](#the-configuration-file) only. `"job"` by default. On Windows the child is assigned to a Job Object before the first ACP byte, and a child that cannot be contained is never started. `"taskkill"` opts into a job-less spawn on Windows, for a host without `bun:ffi`: teardown then runs `taskkill /PID <pid> /T /F` and the child's own exit is the only confirmation. That gives up kill-on-close, so a host that crashes leaves the child and its descendants running. POSIX ignores the option. Any value other than `"job"` or `"taskkill"` fails activation. |
 | `idleTimeout` | number of minutes, or `false` | Five by default. How long a session may have nothing to do — no turn running or queued, no tool call OpenCode is executing for Vibe, no question waiting for an answer, no background result waiting for the next message — before its `vibe-acp` child is ended. The next message spawns one and reopens the same Vibe session, so the cost is the runtime's cold start, never the conversation. `0` or `false` keeps every child for as long as OpenCode runs. See below, including what each choice costs. |
@@ -107,10 +109,15 @@ at a managed copy. A candidate is accepted only when it is an absolute path to a
 resolves it to one; a relative `PATH` entry is skipped, so nothing resolves against the current working directory. That
 is the whole check: the executable is followed to its target and no ownership, mode or provenance test is made, and a
 `PATH` entry is trusted the way any CLI trusts it. The resolved path and the version it reports are logged once per
-activation (`[vibe-agent] runtime.resolved … v3.2.0`). When nothing is found — or the runtime reports a version below
-3.2.0 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
+activation (`[vibe-agent] runtime.resolved … v3.2.2`). When nothing is found — or the runtime reports a version below
+3.2.2 — activation still succeeds, with exactly one placeholder model (`vibe-agent/vibe-not-installed` or
 `vibe-agent/vibe-outdated`) whose reply is the command that fixes it, and the TUI shows the same sentence at startup.
 A user with no usable runtime can still select that model and read the fix.
+
+A runtime that resolves can still be installed incompletely. If its interpreter cannot import
+`cryptography.exceptions`, Vibe's MCP client isolates every MCP server, including this plugin's host-tool bridge.
+Activation raises an `error` notice naming the reinstall (`uv tool install --force mistral-vibe`, after quitting
+OpenCode); turns still run, but host tools stay unavailable until the runtime is repaired.
 
 `prestart` is on by default: at activation, once the runtime resolves, the plugin starts one `vibe-acp` for the
 directory this OpenCode instance opened and drives it through `initialize`, so the runtime's boot is already paid when
@@ -181,7 +188,7 @@ tool and the OpenCode permission rule to allow (for example
 `{ "permissions": [{ "action": "subagent", "resource": "general", "effect": "allow" }] }`), or the call can be run
 from OpenCode directly. Denials come back as tool errors, never as silent failures. `[]` or `null` turns off the
 bridge and only the bridge: no bridge process, no MCP server declared in a session, no host-tool hooks, nothing
-exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.0 runtime floor with its
+exposed. Everything else 0.2.0 changed still holds — the AGENTS.md de-duplication, the 3.2.2 runtime floor with its
 placeholder model, and the `thought_level` reasoning-level lookup.
 
 ### The configuration file
@@ -237,7 +244,7 @@ own in a primary session, in a child session and in a setup with no other plugin
 
 ### The startup notice
 
-When the runtime is missing or below 3.2.0, the notice is the placeholder model's reply: pick
+When the runtime is missing or below 3.2.2, the notice is the placeholder model's reply: pick
 `vibe-agent/vibe-not-installed` or `vibe-agent/vibe-outdated` and any message returns the explanation and the command
 that fixes it. This works the same in the TUI and the desktop GUI, so it is the reading to rely on.
 
@@ -394,7 +401,7 @@ A fifth path exists — writing Vibe models into an OMO Slim preset — and it i
 ### When a model is missing
 
 `vibe-agent/vibe-not-installed` and `vibe-agent/vibe-outdated` are the two placeholder models: either one means the
-plugin found no `vibe-acp`, or found one below 3.2.0, instead of a catalogue. Install or upgrade the runtime with the
+plugin found no `vibe-acp`, or found one below 3.2.2, instead of a catalogue. Install or upgrade the runtime with the
 command that model's reply prints, then restart OpenCode, which runs activation again and resolves the runtime once
 more. Activation logs the runtime it settled on — `[vibe-agent] runtime.resolved <binary> v<version>`, or
 `runtime.placeholder` with the failure — which is the line a support report starts with ([Diagnostics](#diagnostics)).
@@ -497,7 +504,10 @@ configuration.
 The resources are the invocation values from the call — the path, command, URL or query — relative to the session
 directory where they are inside it. A known action whose resource is missing is refused, never downgraded. OpenCode
 answers allow, deny or its own interactive prompt; a denial is returned to Vibe as the reject option and a plain
-rejection cancels the step. The plugin never answers a session or permanent grant and never saves an approval.
+rejection cancels the step. The plugin never answers a session or permanent grant, so no approval ever rewrites
+`~/.vibe/config.toml`. When OpenCode's prompt offers "Allow always", that answer is persisted by OpenCode as a project
+rule — the exact resource, never a wider pattern: a resource holding a rule wildcard (`*` or `?`) saves nothing and
+offers no "always", and an `external_directory` glob is saved as that glob.
 
 **A Vibe tool outside that table asks once per call.** It reaches OpenCode as the generic `vibe` action, with the
 tool's own name as the resource, so with no rule for it OpenCode asks every time the tool is invoked — a prompt per
@@ -658,9 +668,9 @@ call. When Vibe later names the session — its own auto title, or a title after
 title too, but only while the session still carries the title the plugin wrote. A rename by the user always wins. If you
 set `agents.title.model` yourself, the hook is not called for that request, so your title model keeps its own answer.
 
-**Compaction is answered, not proxied.** The plugin's `compaction` hook returns OpenCode's summary itself, so no
-compaction request reaches a model and `agents.compaction.model` no longer has to point at a non-Vibe model
-([Compaction](#compaction)).
+**Compaction is answered, not proxied.** The plugin's `compaction` hook returns OpenCode's summary itself — Vibe's own
+summary, or a deterministic fallback when Vibe cannot supply one — so no compaction request reaches a model and
+`agents.compaction.model` no longer has to point at a non-Vibe model ([Compaction](#compaction)).
 
 A model selection is `"<provider>/<model>"` or `{ "providerID", "model", "variant" }`, and the agent takes one. Any
 provider works. A `title` or `generate` request that still reaches this provider fails with an error naming the OpenCode
@@ -670,15 +680,25 @@ setting to change, and nothing is sent to Vibe; for `title` that means the bridg
 ## Compaction
 
 OpenCode compacts a session when its own estimate of the context reaches the window, and when you run `/compact`. Those
-requests never reach a model — the plugin answers them in its own `compaction` hook, and compacts the Vibe session the
-host's history stands for.
+requests never reach a model: the plugin answers them in its own `compaction` hook, which asks Vibe to compact the
+session the host's history stands for.
 
-- **The compaction is answered, not proxied.** The hook returns a summary built from the request OpenCode would have
-  sent: the objective the conversation opened with and the asks it ended on, bounded. A request that already opens with
-  an earlier checkpoint carries that checkpoint's summary forward, so a second compaction deepens the first instead of
-  forgetting it. OpenCode keeps the newest part of the conversation verbatim beside it, as it does for any model.
-  Leaving `agents.compaction.model` unset, the default, is what a Vibe model needs; pointing it at another model is only
-  useful if you want that model writing the summary.
+- **Vibe writes the summary.** The hook sends Vibe's own `/compact` in the existing Vibe session and returns the summary
+  Vibe emits on the completed tool call, so OpenCode stores its checkpoint with Vibe's summary and makes no compaction
+  model call. The two updates Vibe sends are correlated by the call id from the start update; the summary's text is never
+  used to find its own update. Nothing of the summary is kept in this plugin's session row: the checkpoint is OpenCode's.
+- **One Vibe compaction per checkpoint.** OpenCode can write a background summary before compaction is due, and that
+  precompute also runs this hook. While the checkpoint the hook answered is still held — no turn has consumed it — a later
+  request reuses that text, extended with the asks the newer request carries, instead of compacting a Vibe history that is
+  already compacted. A child the idle clock retired is reopened through the normal `session/load` path before `/compact`.
+- **A live turn, a failure, an empty answer and an interruption fall back.** The hook answers with a deterministic
+  summary built from the request OpenCode would have sent — the objective the conversation opened with and the asks it
+  ended on, bounded — and never with an empty summary. A compaction that settles without text is answered the same way and
+  is not asked for again. A request that already opens with an earlier checkpoint carries that checkpoint's summary
+  forward, so a second compaction deepens the first instead of forgetting it. An interrupted hook sends `session/cancel`
+  and answers with the same deterministic text, so Vibe never keeps compacting for a caller that is gone. Leaving
+  `agents.compaction.model` unset, the default, is what a Vibe model needs; pointing it at another model is only useful if
+  you want that model writing the summary.
 - **The Vibe session survives it.** A checkpoint makes the visible history shorter than what Vibe was delivered, and the
   plugin lines the request up against what it delivered rather than against the checkpoint's text: everything delivered
   is behind the checkpoint, so what follows it — and whatever it swallowed on the way, such as the ask that triggered an
@@ -687,10 +707,11 @@ host's history stands for.
   restarts the session the way an edit or a fork does: a seeded copy, the checkpoint's own text, and the short notice the
   stream already carries. The last case is real — a compaction taken before your ask entered the history keeps that ask
   inside the checkpoint — and it costs a fresh Vibe session for that turn, never a wrong one.
-- **Vibe compacts its own session at that turn.** Before the first prompt after a host compaction, the plugin sends
-  Vibe's `/compact`, once per checkpoint, so Vibe's history and prompt cache are summarized down to Vibe's own tail
-  instead of being rebuilt from the host's summary. It runs only in a session that still holds the history the
-  checkpoint describes, and only while that session is idle — a Vibe session mid-turn is never prompted.
+- **A checkpoint the hook did not serve is mirrored at the next turn.** A turn already running, or a failed `/compact`,
+  leaves the plugin to send Vibe's `/compact` before the next turn's prompt, once
+  per checkpoint, so Vibe's history and prompt cache are still summarized down to Vibe's own tail instead of being
+  rebuilt from the host's summary. A checkpoint the hook already served is not compacted twice. It runs only while that
+  session is idle and still holds the history the checkpoint describes.
 - **A fork or a revert after a compaction seeds.** The host stops showing the messages a checkpoint replaced, so no
   position in Vibe's journal names a boundary the host can still cut at. Both still work; both pay for a fresh Vibe
   session, as any boundary the journal cannot name does.
@@ -739,9 +760,9 @@ host's history stands for.
   host and never a capability claim, so a request should not be sized to it.
 - **Two compactions exist, and both are served.** Vibe compacts its own session when its context reaches the model's
   threshold (`auto_compact_threshold`); OpenCode's own automatic compaction fires from the measured prompt and is
-  answered by this plugin, which then compacts the Vibe session to match ([Compaction](#compaction)). Vibe's ACP surface
-  reports that its compaction finished but not the summary text, so the two summaries are separate objects, and
-  OpenCode's is the one its context meter counts.
+  answered by this plugin, which asks Vibe to compact and stores the summary Vibe emits
+  ([Compaction](#compaction)). A checkpoint the hook could not serve is mirrored at the next turn, and OpenCode keeps the
+  plugin's deterministic summary. OpenCode's summary is the one its context meter counts.
 
 ## Sessions, reloads and recovery
 
@@ -815,7 +836,7 @@ host's history stands for.
   so the first fork or revert after upgrading cannot name a journal entry and falls back; the counts exist from the next
   accepted prompt on, and nothing is refused either way.
 
-### Known limitations in 0.4.2
+### Known limitations in 0.4.4
 
 - **The first start with an empty cache runs one discovery pass before Vibe's models appear.** Each model's reasoning
   levels come from its own catalogue entry, so discovery does not switch Vibe to every model; a runtime that names no
@@ -849,15 +870,14 @@ host's history stands for.
 - **The tools offered to a Vibe session are fixed for that session.** Vibe has no per-tool switch over ACP and asks
   a server for its tools once, so a tool that appears later arrives with the next session
   ([Options](#options)).
-- **Titles are bridged and compaction is answered, so neither needs another model.** The title hook answers OpenCode
+- **Titles are bridged and compaction is served, so neither needs another model.** The title hook answers OpenCode
   with a first-message title and applies Vibe's later title while the session still carries it; a non-Vibe
   `agents.title.model` keeps its own answer. OpenCode's compaction request is answered by the plugin's own `compaction`
-  hook, so `agents.compaction.model` no longer has to point at a non-Vibe model
+  hook — with Vibe's summary — so `agents.compaction.model` no longer has to point at a non-Vibe model
   ([Titles and compaction need no other model](#titles-and-compaction-need-no-other-model)).
-- **Vibe's compaction summary is unavailable to ACP clients.** `/compact` reports its start and finish through a tool
-  call, and a reload replay carries only a checkpoint with `summaryLength`; the app-server `session/compact` response
-  has the summary, but ACP has no method that returns it. The summary OpenCode keeps is therefore this plugin's own,
-  built from the request the host would have sent.
+- **A runtime below 3.2.2 is the placeholder model.** The summary crossed ACP in 3.2.2, and the floor rose with it: an
+  older runtime resolves as outdated and the plugin serves `vibe-agent/vibe-outdated`, whose reply is the upgrade
+  command, instead of answering compaction from a detail that carries no text.
 - **Operations Vibe performs without asking never reach OpenCode's permission rules.** It is not a guarantee that
   OpenCode sees everything: operations Vibe never asks about still bypass it
   ([What OpenCode does and does not decide](#what-opencode-does-and-does-not-decide)).

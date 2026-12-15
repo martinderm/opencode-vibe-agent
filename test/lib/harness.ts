@@ -183,6 +183,8 @@ export interface HarnessOptions {
   readonly history?: HistorySource
   /** How long a cancel gets before the tree is retired. */
   readonly cancelSettleMs?: number
+  /** Whether the runtime can serve `/compact` with a summary; false is an unparsed version. */
+  readonly compaction?: SessionOptions["compaction"]
   /**
    * The host tools to bridge: absent leaves the bridge unattached, `[]` attaches it
    * automatic (whatever the request carried, minus Vibe's native equivalents), and a
@@ -332,6 +334,7 @@ export function harness(script: unknown, options: HarnessOptions = {}): Harness 
     ...(options.prices === undefined ? undefined : { prices: options.prices }),
     ...(options.onCost === undefined ? undefined : { onCost: options.onCost }),
     ...(options.cancelSettleMs === undefined ? undefined : { cancelSettleMs: options.cancelSettleMs }),
+    ...(options.compaction === undefined ? undefined : { compaction: options.compaction }),
     ...(hostTools === undefined ? undefined : { hostTools }),
     ...(hostTools === undefined
       ? {}

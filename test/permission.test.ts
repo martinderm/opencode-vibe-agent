@@ -5,7 +5,7 @@
 // agent asks exactly what the script says, and the assertion is a fake Effect.
 
 import { describe, expect, test } from "bun:test"
-import { map, type AnnouncedCall } from "../src/acp/permission.ts"
+import { map, saveFor, type AnnouncedCall } from "../src/acp/permission.ts"
 import type { PermissionRequest } from "../src/acp/client.ts"
 import {
   asking,
@@ -209,6 +209,25 @@ describe("the §4.2 mapping", () => {
     expect(map({ request: request({ tool: "bash", rawInput: {} }), ...binding }).kind).toBe("refuse")
   })
 
+  test("an unannounced sub-agent ask maps the invocation Vibe carries on it", () => {
+    // Vibe does not stream a sub-agent's tool calls, so the permission request is the
+    // only place the invocation appears (`vibe/acp/agent.py:_answer_callback`).
+    const sub: PermissionRequest = {
+      sessionId: "sess-1",
+      toolCall: {
+        toolCallId: "sub-1",
+        _meta: { tool_name: "read_file" },
+        rawInput: { filePath: "src/a.ts" },
+      },
+      options: [{ optionId: "allow_once" }],
+    }
+    expect(map({ request: sub, acpSessionId: "sess-1", calls: new Map(), location: CWD })).toEqual({
+      kind: "assert",
+      tool: "read_file",
+      checks: [{ action: "read", resources: ["src/a.ts"] }],
+    })
+  })
+
   test("a request whose tool name disagrees with the announcement is refused", () => {
     const announced = call("c1", "bash", { command: "ls" })
     const mismatched: PermissionRequest = {
@@ -217,6 +236,26 @@ describe("the §4.2 mapping", () => {
       options: [],
     }
     expect(map({ request: mismatched, acpSessionId: "sess-1", calls: announced, location: CWD }).kind).toBe("refuse")
+  })
+})
+
+describe("the resources an approval may save (§4.2)", () => {
+  test("a resource with no rule wildcard is saved as itself", () => {
+    expect(saveFor({ action: "shell", resources: ["npm test"] })).toEqual(["npm test"])
+    expect(saveFor({ action: "edit", resources: ["src/a.ts"] })).toEqual(["src/a.ts"])
+    expect(saveFor({ action: "vibe", resources: ["mcp__docs__search"] })).toEqual(["mcp__docs__search"])
+  })
+
+  test("a resource a rule wildcard could widen saves nothing", () => {
+    // `*` and `?` are rule wildcards, so persisting either would grant more than
+    // the prompt named.
+    expect(saveFor({ action: "shell", resources: ["rm -rf build/*"] })).toBeUndefined()
+    expect(saveFor({ action: "grep", resources: ["TODO?"] })).toBeUndefined()
+  })
+
+  test("an external-directory glob is saved as that glob", () => {
+    // The ask declared this directory itself, so "always" means that directory.
+    expect(saveFor({ action: "external_directory", resources: ["/elsewhere/*"] })).toEqual(["/elsewhere/*"])
   })
 })
 
@@ -233,6 +272,35 @@ describe("the relay end to end", () => {
     expect(assertion.agent).toBe("build")
     expect(assertion.action).toBe("shell")
     expect(assertion.resources).toEqual(["npm test"])
+    expect(answered(h, "c1")).toBe("allow_once")
+    await h.dispose()
+  })
+
+  test("an allowed ask offers its exact resource to \"always\"", async () => {
+    const h = harness({ turns: [[askCall, askPermission, { text: "done" }]] })
+    await driveTurn(h.sessions, { prompt: userPrompt("run the tests") })
+    // What the host persists on "always" is the resource the prompt shows, and
+    // the answer to Vibe is still a one-time grant.
+    expect(h.assertions[0]!.input.save).toEqual(["npm test"])
+    expect(answered(h, "c1")).toBe("allow_once")
+    await h.dispose()
+  })
+
+  test("an ask whose resource a wildcard could widen offers no \"always\"", async () => {
+    const h = harness({
+      turns: [
+        [
+          { call: { id: "c1", tool: "bash", input: { command: "rm -rf build/*" } } },
+          askPermission,
+          { text: "done" },
+        ],
+      ],
+    })
+    await driveTurn(h.sessions, { prompt: userPrompt("clean up") })
+    // Saving `rm -rf build/*` would allow `build/` plus anything the glob matches,
+    // which is more than the prompt shows; the host's own unanalyzed shell requests
+    // take the same position.
+    expect(h.assertions[0]!.input.save).toBeUndefined()
     expect(answered(h, "c1")).toBe("allow_once")
     await h.dispose()
   })
@@ -336,6 +404,7 @@ describe("the relay end to end", () => {
     await driveTurn(h.sessions, { prompt: userPrompt("read it") })
     expect(h.assertions.map((entry) => entry.input.action)).toEqual(["external_directory", "read"])
     expect(h.assertions[0]!.input.resources).toEqual(["/elsewhere/*"])
+    expect(h.assertions[0]!.input.save).toEqual(["/elsewhere/*"])
     expect(h.assertions[1]!.input.action).toBe("read")
     await h.dispose()
   })

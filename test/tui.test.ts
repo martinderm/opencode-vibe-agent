@@ -43,7 +43,7 @@ describe("the TUI startup toast", () => {
     try {
       const exe = join(dir, "vibe-acp.exe")
       writeFileSync(exe, "", "utf8")
-      expect(await startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: async () => "vibe-acp 3.2.0\r\n" })).toBeUndefined()
+      expect(await startupToast({ binary: exe }, { env: {}, home: tmpdir(), run: async () => "vibe-acp 3.2.2\r\n" })).toBeUndefined()
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
@@ -91,7 +91,7 @@ describe("what the TUI entry shows at startup", () => {
     await withRig(
       (exe) => JSON.stringify({ binary: exe }),
       async (rig) => {
-        expect(await notices(rig, {}, "3.2.0")).toEqual([])
+        expect(await notices(rig, {}, "3.2.2")).toEqual([])
       },
     )
   })
@@ -116,7 +116,7 @@ describe("what the TUI entry shows at startup", () => {
     await withRig(
       (exe) => JSON.stringify({ binary: exe, prestart: "yes" }),
       async (rig) => {
-        const shown = await notices(rig, {}, "3.2.0")
+        const shown = await notices(rig, {}, "3.2.2")
         expect(shown).toHaveLength(1)
         expect(shown[0]?.level).toBe("warning")
         expect(shown[0]?.message).toContain(rig.settings)
@@ -129,7 +129,7 @@ describe("what the TUI entry shows at startup", () => {
     await withRig(
       (exe) => JSON.stringify({ binary: exe }),
       async (rig) => {
-        const shown = await notices(rig, { containment: "taskkill" }, "3.2.0")
+        const shown = await notices(rig, { containment: "taskkill" }, "3.2.2")
         expect(shown.map((notice) => notice.message)).toEqual([
           `vibe-agent: the plugin option "containment" is ignored: it is read only from ${rig.settings}`,
         ])
@@ -149,7 +149,7 @@ describe("the notices the TUI shows", () => {
   writeFileSync(settings, JSON.stringify({ binary: exe }), "utf8")
 
   /** What the entry is told about the machine: a stub runtime, and a probe that answers `version`. */
-  function locate(version = "3.2.0"): StartupOptions {
+  function locate(version = "3.2.2"): StartupOptions {
     return { env: {}, home: tmpdir(), settings, run: async () => `vibe-acp ${version}\r\n` }
   }
 

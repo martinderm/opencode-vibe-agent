@@ -6,11 +6,11 @@
 // about what actually crossed the ACP wire.
 
 import { describe, expect, test } from "bun:test"
-import { Effect } from "effect"
+import { Effect, Fiber } from "effect"
 import { compactSummary } from "../src/acp/compaction.ts"
 import { STORAGE_SESSION } from "../src/config.ts"
 import { NOTICE } from "../src/model/prompt.ts"
-import { compactionAnswer } from "../src/plugin.ts"
+import { COMPACTION_EMPTY_NOTICE, compactionAnswer } from "../src/plugin.ts"
 import { conversation, harness, parts, text, userPrompt, waitFor, type Harness } from "./lib/harness.ts"
 
 /** One request message as the `compaction` hook carries it: a role and its content. */
@@ -62,10 +62,74 @@ interface HookEvent {
   result?: { summary: string }
 }
 
+/** One `/compact` update as the fake logged it, for the exact-shape assertion. */
+interface CompactUpdate {
+  readonly sessionUpdate?: string
+  readonly toolCallId?: string
+  readonly title?: string
+  readonly status?: string
+  readonly content?: ReadonlyArray<{ readonly content?: { readonly text?: string } }>
+}
+
+/** The fake's logged updates, as the exact ACP payloads it sent. */
+function compactUpdates(h: Harness): CompactUpdate[] {
+  return h.entries("compact-update").map((entry) => {
+    // SAFETY: the fake logs the update payload it just put on the wire; the test reads the
+    // fields it sent there, never a value the runtime invented.
+    return entry.update as CompactUpdate
+  })
+}
+
 /** Runs the plugin's compaction hook for a session, as the host does before the summary. */
-async function compacted(h: Harness, messages: ReadonlyArray<HookMessage>): Promise<HookEvent> {
+async function compacted(
+  h: Harness,
+  messages: ReadonlyArray<HookMessage>,
+  notify?: (level: "warning" | "error", message: string) => void,
+): Promise<HookEvent> {
   const event: HookEvent = { sessionID: "session-1", messages }
-  await Effect.runPromise(compactionAnswer(h.sessions)(event))
+  await Effect.runPromise(compactionAnswer(h.sessions, notify)(event))
+  return event
+}
+
+/**
+ * Runs the hook for `one` and checks the deterministic answer: the summary, and the one
+ * warning the operator reads. Shared by the two fallback cases, which differ only in why
+ * Vibe could not supply one.
+ */
+async function fallback(h: Harness, notice: string): Promise<HookEvent> {
+  const notified: string[] = []
+  const event = await compacted(h, said("one"), (_level, message) => notified.push(message))
+  expect(event.result?.summary).toBe(compactSummary(said("one")))
+  expect(notified).toContain(notice)
+  return event
+}
+
+/** A harness with one scripted turn and one `/compact` summary, for checkpoint cases. */
+function oneAsked(): Harness {
+  return harness({
+    turns: [[{ text: "a" }]],
+    compact: { summary: "Vibe remembered one." },
+  })
+}
+
+/** A harness with two scripted turns and one `/compact` summary, for checkpoint cases. */
+function twoAsked(): Harness {
+  return harness({
+    turns: [[{ text: "a" }], [{ text: "b" }]],
+    compact: { summary: "Vibe remembered one." },
+  })
+}
+
+/**
+ * Runs the hook once, waits for its `/compact`, interrupts it, and returns the event after
+ * the fallback has been written.
+ */
+async function interrupted(h: Harness): Promise<HookEvent> {
+  const event: HookEvent = { sessionID: "session-1", messages: said("one") }
+  const fiber = Effect.runFork(compactionAnswer(h.sessions)(event))
+  await waitFor(() => (h.prompts().includes("/compact") ? true : undefined))
+  await Effect.runPromise(Fiber.interrupt(fiber))
+  await waitFor(() => (event.result === undefined ? undefined : true))
   return event
 }
 
@@ -127,15 +191,263 @@ describe("the summary", () => {
 })
 
 describe("answering the compaction", () => {
-  test("the hook answers with a summary instead of the request reaching the provider", async () => {
-    const h = scripted()
+  test("runs Vibe's /compact and returns the summary it emitted", async () => {
+    const h = harness({
+      turns: [[{ text: "a" }]],
+      compact: { summary: "The parser is at the lexer stage; the next ask is the grammar." },
+    })
     await h.drive({ prompt: userPrompt("one") })
 
     const event = await compacted(h, said("one"))
-    expect(event.result?.summary).toContain("one")
-    // Nothing was prompted: the summary is the host's to store, and Vibe's own history is
-    // untouched by the request that asked for it.
+    expect(event.result?.summary).toBe("The parser is at the lexer stage; the next ask is the grammar.")
+    // The compaction turn is Vibe's own command, not the compaction request reaching a model.
+    expect(h.prompts()).toHaveLength(2)
+    expect(h.prompts().at(-1)).toBe("/compact")
+    expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(1)
+    // The host's result is what skips its compaction model; the hook has no model to skip.
+    expect(event.result?.summary).not.toBe(compactSummary(said("one")))
+    await h.dispose()
+  })
+
+  test("emits the exact 3.2.2 start and completed updates, correlated by call id", async () => {
+    const h = harness({
+      turns: [[{ text: "a" }]],
+      compact: { summary: "What Vibe remembered." },
+    })
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+
+    const updates = compactUpdates(h)
+    expect(updates).toHaveLength(2)
+    expect(updates[0]).toMatchObject({
+      sessionUpdate: "tool_call",
+      title: "Compacting conversation history...",
+      kind: "other",
+      status: "in_progress",
+      content: [
+        {
+          type: "content",
+          content: {
+            type: "text",
+            text: "Automatic context management, no approval required. This may take some time...",
+          },
+        },
+      ],
+    })
+    expect(updates[1]).toMatchObject({
+      sessionUpdate: "tool_call_update",
+      title: "Compacted conversation history",
+      status: "completed",
+      content: [{ type: "content", content: { type: "text", text: "What Vibe remembered." } }],
+    })
+    expect(updates[0]?.toolCallId).toBe(updates[1]?.toolCallId)
+    await h.dispose()
+  })
+
+  test("correlates the summary by call id, not by another call's text", async () => {
+    const h = harness({
+      turns: [[{ text: "a" }]],
+      compact: { summary: "The summary that belongs to this call.", decoy: true },
+    })
+    await h.drive({ prompt: userPrompt("one") })
+
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe("The summary that belongs to this call.")
+    await h.dispose()
+  })
+
+  test("a replaced held summary reuses Vibe's compaction instead of asking again", async () => {
+    const h = twoAsked()
+    await h.drive({ prompt: userPrompt("one") })
+    const first = await compacted(h, said("one"))
+    expect(first.result?.summary).toBe("Vibe remembered one.")
+
+    // The host replaced the held summary with one covering more messages, as its background
+    // precompute does between steps; Vibe's history is already compacted, so the same text
+    // serves it, extended with the newer ask.
+    const again = await compacted(h, [...said("one"), answered, ...said("two")])
+    expect(again.result?.summary).toContain("Vibe remembered one.")
+    expect(again.result?.summary).toContain("Latest requests:")
+    expect(again.result?.summary).toContain("- two")
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "compaction.reused")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a held summary is not served into a live checkpoint turn", async () => {
+    const h = harness({
+      turns: [[{ text: "a" }], [{ text: "starting" }, { gate: "turn-may-end" }, { text: "done" }]],
+      compact: { summary: "Vibe remembered one." },
+    })
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+
+    // The checkpoint turn is live and held at its gate when OpenCode's overflow hook asks
+    // again: the request carries that turn's ask, which the cached summary did not cover.
+    const turn = h.drive({ prompt: conversation(CHECKPOINT, "two") })
+    await waitFor(() =>
+      h.entries("recv").filter((entry) => entry.method === "session/prompt").length >= 2 ? true : undefined,
+    )
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    h.open("turn-may-end")
+    await turn
+    await h.dispose()
+  })
+
+  test("a delivered turn after a held compaction is compacted for its own checkpoint", async () => {
+    const h = twoAsked()
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+    // A turn delivers while the checkpoint is still held, as OpenCode's ordinary turns do
+    // between a precompute and the checkpoint it later applies.
+    await h.drive({ prompt: userPrompt("two") })
+
+    const again = await compacted(h, [...said("one"), answered, ...said("two")])
+    expect(again.result?.summary).toBe("Vibe remembered one.")
+    // The request now covers more delivered history than the first `/compact` did, so it is
+    // a new checkpoint: Vibe compacts it once instead of reusing a summary of less.
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(2)
+    expect(h.events.filter((entry) => entry.event === "compaction.reused")).toHaveLength(0)
+
+    // The same request again is the checkpoint Vibe just compacted; it is not asked twice.
+    const held = await compacted(h, [...said("one"), answered, ...said("two")])
+    expect(held.result?.summary).toBe("Vibe remembered one.")
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(2)
+    await h.dispose()
+  })
+
+  test("a shorter request after the compaction is answered from the request", async () => {
+    const h = oneAsked()
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, [...said("one"), answered])
+
+    // A revert inside the last turn drops the answer without moving the delivered lineage.
+    // The checkpoint Vibe wrote covers it, so it is not served into the shorter request.
+    const messages = said("one")
+    const event = await compacted(h, messages)
+    expect(event.result?.summary).toBe(compactSummary(messages))
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a checkpoint that replaced the compacted history is answered from the request", async () => {
+    const h = oneAsked()
+    await h.drive({ prompt: userPrompt("one") })
+    await compacted(h, said("one"))
+
+    const messages = said(checkpoint("Vibe remembered one.", "[User]: one"))
+    const event = await compacted(h, messages)
+    // The request no longer carries the messages the summary covered, so Vibe has nothing
+    // newer to compact; the request's own fallback keeps the ask the checkpoint swallowed.
+    expect(event.result?.summary).toBe(compactSummary(messages))
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "compaction.reused")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("a compaction that settled without text is not asked again", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], compact: { missing: true } })
+    await h.drive({ prompt: userPrompt("one") })
+    await fallback(h, COMPACTION_EMPTY_NOTICE)
+
+    // The checkpoint was not consumed, so a later request is the same one: Vibe is not
+    // asked to compact an already-compacted history a second time.
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a retired child is loaded and then compacted", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }]], compact: { summary: "Vibe remembered one." } },
+      { idleTimeoutMs: 40 },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+    await waitFor(() => (h.events.some((entry) => entry.event === "child.idle_retired") ? true : undefined))
+
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe("Vibe remembered one.")
+    // A compaction is not a turn: it spawns a child and loads the session it names.
+    expect(h.entries("recv").filter((entry) => entry.method === "session/load")).toHaveLength(1)
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("an interrupted compaction retires a child that ignores the cancel", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }], [{ text: "b" }]], compact: { hold: true, deaf: true } },
+      { cancelSettleMs: 100 },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+
+    const event = await interrupted(h)
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.entries("cancel")).toHaveLength(1)
+
+    // The bound is containment, not a compaction deadline: the queue is released, so the
+    // next turn is served instead of waiting forever on a prompt nobody reads.
+    await h.drive({ prompt: userPrompt("two") })
+    expect(h.prompts().some((prompt) => prompt.includes("two"))).toBe(true)
+  }, 15_000)
+
+  test("an unparsed version is answered without a /compact", async () => {
+    const h = harness(
+      { turns: [[{ text: "a" }]], compact: { summary: "Vibe remembered one." } },
+      { compaction: false },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(0)
+    await h.dispose()
+  })
+
+  test("an interrupted hook cancels Vibe and answers with the deterministic summary", async () => {
+    const h = harness({ turns: [[{ text: "a" }]], compact: { hold: true } })
+    await h.drive({ prompt: userPrompt("one") })
+
+    // The abort reaches the prompt's own await, so the cancel and the answer land just
+    // after the fiber is released.
+    const event = await interrupted(h)
+    expect(h.entries("cancel")).toHaveLength(1)
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    expect(h.events.some((entry) => entry.event === "session.compacted")).toBe(false)
+    await h.dispose()
+  })
+  // Two ways a runtime can finish without a usable summary: it omits the completed update,
+  // or sends one with no content. Both compact Vibe and both must not be compacted again.
+  test.each([
+    { name: "omits the completed update", compact: { missing: true } },
+    { name: "sends a completed update with no text", compact: { empty: true } },
+  ])("a runtime that $name falls back and is not repeated", async ({ compact }) => {
+    const h = harness({ turns: [[{ text: "a" }]], compact })
+    await h.drive({ prompt: userPrompt("one") })
+
+    await fallback(h, COMPACTION_EMPTY_NOTICE)
+    expect(h.events.filter((entry) => entry.event === "session.compact.no-summary")).toHaveLength(1)
+
+    await h.drive({ prompt: conversation(CHECKPOINT, "two") })
+    // Vibe did compact, so the next turn must not send the mirror a second time.
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a compaction hook that arrives during a live turn falls back instead of waiting", async () => {
+    const h = harness({ turns: [[{ gate: "release" }, { text: "a" }]] })
+    const live = h.driveLive({ prompt: userPrompt("one") })
+    await waitFor(() => (h.prompts().length === 1 ? true : undefined))
+
+    const event = await compacted(h, said("one"))
+    expect(event.result?.summary).toBe(compactSummary(said("one")))
+    // The live turn owns the session; a /compact here would queue behind the very hook
+    // the turn is waiting on, so the fallback is the only safe answer.
     expect(h.prompts()).toHaveLength(1)
+    h.open("release")
+    await live.done
     await h.dispose()
   })
 

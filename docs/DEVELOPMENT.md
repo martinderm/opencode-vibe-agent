@@ -4,7 +4,7 @@
 rules. This file covers the loops you repeat while developing: the scripted Vibe harness, live runs against a real
 OpenCode, hot reload, and the traps that cost time when you meet them cold.
 
-The suite needs no Vibe account and makes no model call. A live run does need `vibe-acp` 3.2.0 or newer, signed in.
+The suite needs no Vibe account and makes no model call. A live run does need `vibe-acp` 3.2.2 or newer, signed in.
 
 ## The test harness
 

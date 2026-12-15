@@ -46,6 +46,7 @@ import {
 } from "./config.ts"
 import {
   Sessions,
+  type CompactAttempt,
   type DirectorySource,
   type ForkBoundary,
   type HistorySource,
@@ -67,6 +68,7 @@ import {
   canonicalPath,
   locateNode,
   resolveRuntime,
+  runtimeHealth,
   type Runtime,
   type RuntimeFailure,
   type RuntimeResolution,
@@ -191,6 +193,14 @@ export default Plugin.define({
           `runtime.resolved ${resolved.runtime.binary}` +
             (resolved.runtime.version === undefined ? " (version unparsed)" : ` v${resolved.runtime.version}`),
         )
+        // A runtime whose own Python cannot import the module Vibe's MCP client needs
+        // starts, but every MCP server is isolated — including the host-tool bridge. The
+        // install is the problem, and only the user can repair it, so activation says so
+        // before a session silently loses tools (§2.4, §4.6).
+        const health = yield* Effect.promise(() => runtimeHealth(resolved.runtime.binary))
+        if (health.status === "broken") {
+          notifier.notify("error", health.message, { line: `runtime.unhealthy ${health.message}` })
+        }
       }
       // Soft on purpose (D8): a missing or too-old runtime is a model that explains the
       // fix, never a failed activation. Only a broken option fails activation.
@@ -321,6 +331,9 @@ export default Plugin.define({
         // How long a session may have nothing to do before its child is retired (§3.1),
         // read in milliseconds so the registry decides nothing about the setting's unit.
         idleTimeoutMs: idleMs,
+        // A runtime whose version did not parse is served `/compact`'s fallback rather
+        // than a summary its detail may not carry (§3.3).
+        compaction: resolved.runtime?.version !== undefined,
         // Opt-in diagnostics: lifecycle notes (ids, reasons, outcomes; never content) on
         // stderr and in this plugin's own log file (§3.11), each payload bounded and one
         // activation capped at 200 of them.
@@ -465,7 +478,9 @@ export default Plugin.define({
       yield* ctx.session.hook("retry", vetRetry(), { providerID: PROVIDER_ID })
 
       // OpenCode's compaction, answered by this plugin instead of by a model (§3.3).
-      yield* ctx.session.hook("compaction", compactionAnswer(sessions), { providerID: PROVIDER_ID })
+      yield* ctx.session.hook("compaction", compactionAnswer(sessions, (level, message) => notifier.notify(level, message)), {
+        providerID: PROVIDER_ID,
+      })
 
       yield* Effect.forkScoped(
         ctx.event
@@ -862,9 +877,14 @@ export interface CompactionEvent {
   result?: { readonly summary: string }
 }
 
-/** What the hook needs from the registry: the delivered lineage the checkpoint covers. */
+/** What the hook needs from the registry: the checkpoint it covers and Vibe's own compaction. */
 export interface CompactionSessions {
   observeCompaction(sessionID: string, users: ReadonlyArray<RequestContent>): void
+  /**
+   * Runs Vibe's `/compact` in the session this checkpoint describes (§3.3). It answers
+   * with the summary the runtime returned, or the reason no summary may be used.
+   */
+  compact(sessionID: string, messages: ReadonlyArray<{ readonly role?: unknown; readonly content?: RequestContent }>, signal?: AbortSignal): Promise<CompactAttempt>
 }
 
 /** What a compaction says when the summary cannot be drawn from the request. */
@@ -872,20 +892,26 @@ const COMPACTION_FALLBACK =
   "Earlier conversation, summarized by Mistral Vibe before its own compaction. The summary's text could not be " +
   "read from this request."
 
+/** The sentence a runtime that should have returned one, but did not, earns. */
+export const COMPACTION_EMPTY_NOTICE =
+  "compaction.fallback Vibe finished its compaction without a summary, so OpenCode stores the plugin's own summary. " +
+  "The Vibe session was compacted; while that checkpoint is held, a later compaction is answered from its request."
+
 /**
  * The `compaction` hook (ARCHITECTURE §3.3): OpenCode's own compaction is answered here
- * instead of reaching the provider, which has no summary to give — Vibe's summary stays
- * inside Vibe. The text is drawn from the request the host would have sent, in memory, and
- * the session records what that checkpoint covered so the turn after it continues the
- * session it has instead of starting over (§3.4). A host that asks and gets no result here
- * still fails the compaction, which is why this answer is the whole path: nothing is sent to
- * Vibe by it, and nothing is stored.
+ * instead of reaching the provider, which has no summary to give. The hook asks Vibe to
+ * compact its own session and uses the summary it returns; a live turn, a failed or empty
+ * compaction, and an interrupted one are answered from the request the host would have
+ * sent, deterministically and in memory. The session records what the checkpoint covered
+ * so the turn after it continues the session it has instead of starting over (§3.4).
+ * Nothing is stored: the checkpoint is the host's own.
  */
 export function compactionAnswer(
   sessions: CompactionSessions,
+  notify?: (level: "warning" | "error", message: string) => void,
 ): (event: CompactionEvent) => Effect.Effect<void> {
   return (event) =>
-    Effect.sync(() => {
+    Effect.promise(async (signal) => {
       const users: RequestContent[] = []
       for (const message of event.messages) {
         if (message.role !== "user" || message.content === undefined) continue
@@ -893,6 +919,19 @@ export function compactionAnswer(
       }
       sessions.observeCompaction(event.sessionID, users)
       try {
+        const attempt = await sessions.compact(event.sessionID, event.messages, signal)
+        // An interrupted hook answers with the deterministic summary: the compaction it
+        // asked for was cancelled, so there is no Vibe text to store.
+        if (attempt.reason === "interrupted") {
+          event.result = { summary: compactSummary(event.messages) }
+          return
+        }
+        const summary = attempt.summary?.trim()
+        if (summary !== undefined && summary.length > 0) {
+          event.result = { summary }
+          return
+        }
+        if (attempt.reason === "missing-summary") notify?.("warning", COMPACTION_EMPTY_NOTICE)
         event.result = { summary: compactSummary(event.messages) }
       } catch {
         // A request this render cannot read is still answered: failing here fails the user's
@@ -1326,7 +1365,7 @@ export function placeholders(failure: RuntimeFailure): CatalogModel[] {
   const name =
     failure.reason === "missing"
       ? "Vibe not installed — select for the fix"
-      : `Vibe ${failure.version ?? "below 3.2.0"} is too old — select for the fix`
+      : `Vibe ${failure.version ?? "below 3.2.2"} is too old — select for the fix`
   return [{ id, name, thinking: [] }]
 }
 

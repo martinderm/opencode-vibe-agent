@@ -18,6 +18,10 @@
 //     "failAccount": true,            // _account/read answers an error
 //     "failCommand": { "command": "/compact", "message": "…" },
 //                                     // refuse that command line before its handler runs
+//     "compact": { "summary": "…", "missing": true, "empty": true },
+//                                     // what `/compact` sends: the 3.2.2 start + completed
+//                                     // pair; `missing` omits the completed update, `empty`
+//                                     // sends one with no text
 //     "onCancel": "hang" | "answer",  // what a running prompt does when cancelled
 //     "onStdinEof": "exit" | "hang",  // what the process does when stdin closes; a
 //                                     // `"hang"` child only ends by being killed, which
@@ -388,6 +392,22 @@ interface Script {
    */
   readonly failCommand?: { readonly command: string; readonly message: string }
   /**
+   * What `/compact` answers (3.2.2's shape, `vibe/acp/utils.py:263-296`). The default is
+   * a summary text; `missing` omits the completed update entirely and `empty` sends one
+   * with no content, the two ways a runtime can finish without a usable summary.
+   */
+  readonly compact?: {
+    readonly summary?: string
+    readonly missing?: boolean
+    readonly empty?: boolean
+    /** Settle a different call first, carrying a decoy summary: correlation is by id, not text. */
+    readonly decoy?: boolean
+    /** Send the start update, then wait for `session/cancel` before answering cancelled. */
+    readonly hold?: boolean
+    /** Ignore `session/cancel` while held, as a runtime that drops it does. */
+    readonly deaf?: boolean
+  }
+  /**
    * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
    * tell a client that issues §5's two reads together from one that asks them in turn: the
    * hold expires (`identity-hold-timeout`) only for the client that waits.
@@ -702,6 +722,11 @@ function update(payload: Record<string, unknown>, sessionId: string): void {
   // The first update a prompt sends is what makes its turn cancellable, exactly as
   // `_run_turn` marks the turn active before it forwards anything.
   if (promptServing) turnActive = true
+  // The compaction pair is logged whole: a test asserts the exact shape Vibe 3.2.2 puts
+  // on the wire, including the call id that correlates the summary with its start.
+  if (payload.title === "Compacting conversation history..." || payload.title === "Compacted conversation history") {
+    log({ ev: "compact-update", sessionId, update: payload })
+  }
   // A real Vibe child forwards an id's updates once per live wrapper around that
   // id, not once per id. `loadLeak` models the wrapper each `session/load` leaves
   // behind; a plugin that reopens in the same child makes the stream multiply.
@@ -1469,9 +1494,10 @@ async function handle(line: string): Promise<void> {
           return
         }
         if (command === "/compact") {
-          // What `/compact` sends around the summary it does not disclose: one checkpoint
-          // pair, whose detail is the summary's length alone
-          // (`vibe/acp/utils.py:228-268`).
+          // What 3.2.2 sends around the summary: a start update, then the summary itself
+          // on the completed update whose `toolCallId` matches the start
+          // (`vibe/acp/utils.py:263-296`). A pre-3.2.2 runtime ends with a length-only
+          // detail; a script can also omit the completed update or its text.
           const call = `compact-${counter("compact")}`
           update(
             {
@@ -1480,24 +1506,72 @@ async function handle(line: string): Promise<void> {
               title: "Compacting conversation history...",
               kind: "other",
               status: "in_progress",
-            },
-            sessionId,
-          )
-          update(
-            {
-              sessionUpdate: "tool_call_update",
-              toolCallId: call,
-              title: "Compacted conversation history",
-              status: "completed",
               content: [
                 {
                   type: "content",
-                  content: { type: "text", text: "Conversation context compacted" },
+                  content: {
+                    type: "text",
+                    text: "Automatic context management, no approval required. This may take some time...",
+                  },
                 },
               ],
             },
             sessionId,
           )
+          if (script.compact?.hold === true) {
+            // Vibe holds a compaction whose client has not answered yet; the cancel is what
+            // ends it. The bound only keeps a broken client from leaving the fixture stuck.
+            const end = Date.now() + 5_000
+            while ((script.compact?.deaf === true || !cancelled) && Date.now() < end) {
+              await new Promise((resolve) => setTimeout(resolve, 10))
+            }
+            if (cancelled) {
+              promptServing = false
+              turnActive = false
+              send({ id, result: { stopReason: "cancelled" } })
+              return
+            }
+          }
+          if (script.compact?.missing !== true) {
+            if (script.compact?.decoy === true) {
+              update(
+                {
+                  sessionUpdate: "tool_call_update",
+                  toolCallId: `${call}-decoy`,
+                  title: "Compacted conversation history",
+                  status: "completed",
+                  content: [
+                    {
+                      type: "content",
+                      content: { type: "text", text: "Conversation context compacted" },
+                    },
+                  ],
+                },
+                sessionId,
+              )
+            }
+            update(
+              {
+                sessionUpdate: "tool_call_update",
+                toolCallId: call,
+                title: "Compacted conversation history",
+                status: "completed",
+                content:
+                  script.compact?.empty === true
+                    ? []
+                    : [
+                        {
+                          type: "content",
+                          content: {
+                            type: "text",
+                            text: script.compact?.summary ?? "The conversation was compacted by Vibe.",
+                          },
+                        },
+                      ],
+              },
+              sessionId,
+            )
+          }
         } else {
           update(
             { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `${command}: ok` } },

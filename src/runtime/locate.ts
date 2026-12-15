@@ -14,9 +14,9 @@
 // The `binary` option still points at it.
 
 import { execFile } from "node:child_process"
-import { realpathSync, statSync } from "node:fs"
+import { closeSync, openSync, readFileSync, readSync, realpathSync, statSync } from "node:fs"
 import { homedir } from "node:os"
-import { isAbsolute, join } from "node:path"
+import { basename, dirname, isAbsolute, join } from "node:path"
 
 export interface LocateOptions {
   /** Absolute path from the plugin's own options. */
@@ -194,14 +194,134 @@ export function locateNode(options: LocateOptions = {}): string | undefined {
   return undefined
 }
 
+/** What one interpreter probe answers: a clean import, or the stderr that refused it. */
+export type HealthProbe = (
+  python: string,
+) => Promise<{ readonly ok: boolean; readonly stderr?: string } | undefined>
+
+/** What the plugin can say about a runtime's MCP dependency before a session uses it. */
+export type RuntimeHealth =
+  | { readonly status: "ok" }
+  | { readonly status: "unknown" }
+  | { readonly status: "broken"; readonly message: string }
+
+const CRYPTOGRAPHY_IMPORT = "import cryptography.exceptions"
+/** The one failure that leaves Vibe's MCP client unable to start any server. */
+const CRYPTOGRAPHY_MISSING = /No module named ['"]cryptography(?:\.exceptions)?['"]/i
+const HEALTH_TIMEOUT_MS = 5_000
+
 /**
- * The oldest runtime this build is written against (ARCHITECTURE §3.2, §4.6). The
- * reasoning-level selector moved to ACP's `thought_level` category in 3.2.0 and the
- * host-tool bridge is written against the 3.2.0 descriptor, so an older runtime is a
+ * The interpreter a launcher names, or the one beside it. A uv executable in
+ * `~/.local/bin` is a trampoline whose embedded shebang names the venv's Python;
+ * the copy inside the venv has it as a sibling. Only an absolute, canonical file
+ * is used, exactly like the runtime itself (ARCHITECTURE §3.1).
+ */
+function launcherText(binary: string): string {
+  const size = statSync(binary).size
+  // A native runtime can be tens of megabytes; only a launcher's first line and its
+  // appended zip payload carry a shebang, so never read more than those windows.
+  const edge = 256 * 1024
+  if (size <= edge * 2) return readFileSync(binary, "utf8")
+  const first = Buffer.alloc(edge)
+  const last = Buffer.alloc(edge)
+  const fd = openSync(binary, "r")
+  try {
+    readSync(fd, first, 0, first.length, 0)
+    readSync(fd, last, 0, last.length, size - last.length)
+  } finally {
+    closeSync(fd)
+  }
+  return `${first.toString("utf8")}\n${last.toString("utf8")}`
+}
+
+function pythonFor(binary: string, platform: NodeJS.Platform): string | undefined {
+  try {
+    const text = launcherText(binary)
+    // A Windows uv launcher embeds the shebang in its appended zip payload, so it is
+    // not at the start of a line; `\S+` stops at the newline that follows the path.
+    for (const match of text.matchAll(/#!(\S+)/g)) {
+      const line = match[1]
+      if (line === undefined) continue
+      const named = canonicalPath(line)
+      // `#!/usr/bin/env python` names the dispatcher, not the interpreter.
+      if (named !== undefined && basename(named) !== "env" && basename(named) !== "env.exe") return named
+    }
+  } catch {
+    // A native executable has no shebang; the sibling search below is next.
+  }
+  const directory = dirname(binary)
+  for (const name of platform === "win32" ? ["python.exe"] : ["python3", "python"]) {
+    const candidate = canonicalPath(join(directory, name))
+    if (candidate !== undefined) return candidate
+  }
+  return undefined
+}
+
+function defaultHealthProbe(timeoutMs: number): HealthProbe {
+  return (python) =>
+    new Promise((resolve) => {
+      execFile(
+        python,
+        ["-c", CRYPTOGRAPHY_IMPORT],
+        { encoding: "utf8", timeout: timeoutMs, windowsHide: true },
+        (error, _stdout, stderr) => {
+          if (error === null) {
+            resolve({ ok: true })
+            return
+          }
+          // A missing or killed interpreter says nothing about this runtime's install.
+          // SAFETY: `execFile` reports its own spawn and timeout failures as errno exceptions.
+          const failure = error as NodeJS.ErrnoException & { readonly killed?: boolean }
+          if (failure.code === "ENOENT" || failure.killed === true) {
+            resolve(undefined)
+            return
+          }
+          resolve({ ok: false, stderr })
+        },
+      )
+    })
+}
+
+/**
+ * Whether the runtime's Python can import the module Vibe's MCP client needs. This is a
+ * fact about the install, not a setting: a missing `cryptography.exceptions` makes every
+ * MCP server unavailable, including the host-tool bridge (§4.6), while the rest of Vibe
+ * may still run. It therefore never refuses the runtime; it gives activation the sentence
+ * that names the reinstall. An absent interpreter, a timeout or an unrelated failure is
+ * `unknown`, never a warning about the wrong thing.
+ */
+export async function runtimeHealth(
+  binary: string,
+  options: {
+    readonly platform?: NodeJS.Platform
+    readonly run?: HealthProbe
+    readonly timeoutMs?: number
+  } = {},
+): Promise<RuntimeHealth> {
+  const python = pythonFor(binary, options.platform ?? process.platform)
+  if (python === undefined) return { status: "unknown" }
+  const outcome = await (options.run ?? defaultHealthProbe(options.timeoutMs ?? HEALTH_TIMEOUT_MS))(python)
+  if (outcome === undefined) return { status: "unknown" }
+  if (outcome.ok) return { status: "ok" }
+  if (!CRYPTOGRAPHY_MISSING.test(outcome.stderr ?? "")) return { status: "unknown" }
+  return {
+    status: "broken",
+    message:
+      `vibe-agent: the Vibe runtime at ${binary} cannot import \`cryptography.exceptions\`, so Vibe's MCP client ` +
+      "cannot start any MCP server, including this plugin's host-tool bridge. The runtime installation is " +
+      "incomplete. Quit OpenCode, reinstall it with the tool that installed it (for uv: " +
+      "`uv tool install --force mistral-vibe`), then start OpenCode again.",
+  }
+}
+
+/**
+ * The oldest runtime this build is written against (ARCHITECTURE §3.2, §3.3, §4.6). The
+ * reasoning-level selector moved to ACP's `thought_level` category in 3.2.0, and 3.2.2 is
+ * the release whose `/compact` returns its summary over ACP, so an older runtime is a
  * resolution failure carrying the upgrade command — not a session that half works, and
  * not a throw (D8): activation registers one placeholder model from it.
  */
-export const MIN_VIBE_VERSION = "3.2.0"
+export const MIN_VIBE_VERSION = "3.2.2"
 
 /** Reads a runtime's own `--version` output; injectable so tests spawn nothing. */
 export type VersionProbe = (binary: string) => Promise<string | undefined>

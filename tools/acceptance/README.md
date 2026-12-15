@@ -23,8 +23,8 @@ node tools/acceptance/run-acceptance.mjs --target real --vibe-home real \
 | `--deadline-ms` | hard stop for the whole run |
 | `--port` | server port; confirm it is free before starting |
 
-The mode that materialized a 3.1.5 vibe-acp is gone: 0.2.0 refuses anything below 3.2.0, so a
-3.1.5 compatibility smoke tested a runtime the release will not run. Choose the binary with
+The mode that materialized a 3.1.5 vibe-acp is gone: this build refuses anything below 3.2.2, so a
+3.1.5 compatibility smoke would test a runtime the release will not run. Choose the binary with
 `--vibe-acp`.
 
 `live-session.mjs` is the other rig: one real OpenCode server, one real prompt, real children.

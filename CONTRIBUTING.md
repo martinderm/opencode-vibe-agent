@@ -18,7 +18,7 @@ the Windows containment path uses `bun:ffi` directly. There is no build step - t
 OpenCode transpiles them.
 
 You do **not** need a Vibe account, a Vibe subscription or a `vibe-acp` binary to develop or test. The suite drives a
-scripted fake runtime over a real, contained child process. A live run does need the official runtime, 3.2.0 or newer,
+scripted fake runtime over a real, contained child process. A live run does need the official runtime, 3.2.2 or newer,
 installed and signed in:
 
 ```sh

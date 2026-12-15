@@ -107,6 +107,8 @@ export interface PermissionRequest {
   readonly sessionId: string
   readonly toolCall: {
     readonly toolCallId?: string
+    /** The invocation, present when Vibe builds the call for a sub-agent ask. */
+    readonly rawInput?: unknown
     readonly _meta?: Record<string, unknown>
   }
   readonly options: ReadonlyArray<PermissionOption>

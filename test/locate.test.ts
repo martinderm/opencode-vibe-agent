@@ -10,8 +10,11 @@ import {
   atLeast,
   locate,
   resolveRuntime,
+  runtimeHealth,
   vibeVersion,
+  type HealthProbe,
   type RuntimeFailure,
+  type RuntimeHealth,
   type RuntimeResolution,
 } from "../src/runtime/locate.ts"
 
@@ -26,6 +29,24 @@ function fake(dir: string): string {
   const path = join(dir, process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp")
   writeFileSync(path, "binary", { mode: 0o755 })
   return path
+}
+
+/** A launcher whose shebang names a sibling interpreter, as uv writes one. */
+function launcher(dir: string, prefix = "") {
+  const python = join(dir, process.platform === "win32" ? "python.exe" : "python")
+  writeFileSync(python, "python", { mode: 0o755 })
+  const exe = join(dir, process.platform === "win32" ? "vibe-acp.exe" : "vibe-acp")
+  writeFileSync(exe, `${prefix}#!${python}\n`, { mode: 0o755 })
+  return { exe, python }
+}
+
+async function healthOf(run: HealthProbe): Promise<RuntimeHealth> {
+  const dir = binDir()
+  try {
+    return await runtimeHealth(launcher(dir).exe, { platform: process.platform, run })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 }
 
 /**
@@ -220,7 +241,7 @@ describe("the runtime this build accepts", () => {
       expect(refused.reason).toBe("outdated")
       expect(refused.version).toBe("3.1.4")
       expect(refused.error).toContain("3.1.4")
-      expect(refused.error).toContain("3.2.0")
+      expect(refused.error).toContain("3.2.2")
       expect(refused.error).toContain("uv tool upgrade mistral-vibe")
     } finally {
       rmSync(dir, { recursive: true, force: true })
@@ -293,12 +314,65 @@ describe("the runtime this build accepts", () => {
     const dir = binDir()
     try {
       const exe = fake(dir)
-      const resolved = await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.2.0\r\n") })
+      const resolved = await resolveRuntime({ binary: exe, env: {}, home: tmpdir(), run: probe("vibe-acp 3.2.2\r\n") })
       expect(resolved.error).toBeUndefined()
-      expect(resolved.runtime).toEqual({ binary: realpathSync(exe), version: "3.2.0" })
+      expect(resolved.runtime).toEqual({ binary: realpathSync(exe), version: "3.2.2" })
     } finally {
       rmSync(dir, { recursive: true, force: true })
     }
+  })
+
+  test("a runtime with no discoverable interpreter has no health answer", async () => {
+    const dir = binDir()
+    try {
+      const exe = fake(dir)
+      const health = await runtimeHealth(exe, { platform: process.platform })
+      expect(health).toEqual({ status: "unknown" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("the interpreter named by a launcher's embedded shebang is the one probed", async () => {
+    const dir = binDir()
+    try {
+      // A uv Windows launcher appends its zip payload, so the shebang is not at the
+      // start of a line; the parser must find it there too.
+      const { exe, python } = launcher(dir, "PK\\x03\\x04__main__.py")
+      let seen: string | undefined
+      const health = await runtimeHealth(exe, {
+        platform: process.platform,
+        run: async (candidate) => {
+          seen = candidate
+          return { ok: true }
+        },
+      })
+      expect(seen).toBe(realpathSync(python))
+      expect(health).toEqual({ status: "ok" })
+    } finally {
+      rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  test("a runtime missing cryptography.exceptions is broken and names the reinstall", async () => {
+    const health = await healthOf(async () => ({
+      ok: false,
+      stderr:
+        "Traceback (most recent call last):\n" +
+        '  File "mcp/server/request_state.py", line 22, in <module>\n' +
+        "    from cryptography.exceptions import InvalidTag\n" +
+        "ModuleNotFoundError: No module named 'cryptography.exceptions'\n",
+    }))
+    expect(health.status).toBe("broken")
+    if (health.status !== "broken") return
+    expect(health.message).toContain("cryptography.exceptions")
+    expect(health.message).toContain("uv tool install --force mistral-vibe")
+  })
+
+  test("an unrelated probe failure leaves health unknown", async () => {
+    expect(await healthOf(async () => ({ ok: false, stderr: "PermissionError: access denied" }))).toEqual({
+      status: "unknown",
+    })
   })
 
   test("a probe that outlasts its bound reads as unparsed, and never freezes the loop", async () => {
