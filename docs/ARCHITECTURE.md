@@ -583,7 +583,9 @@ is silent, so each way it can end without a published catalogue reports itself i
 read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
 as unreadable, because a line that names nothing is as invisible as no line. A discovery that returns no model reports
 `catalog.empty` and leaves the list the cache already held, and a catalogue that cannot be persisted, or a provider that
-cannot be reloaded after a successful discovery, reports `catalog.failed`. Activation reports neither: there the condition
+cannot be reloaded after a successful discovery, reports `catalog.failed`. Both `discovery.failed` and `catalog.empty`
+carry the diagnostic paths (profile, Vibe home, catalog cache, plugin temp, settings, plugin log) beside the error, so a
+Windows access denial names the path the user has to repair. Activation reports neither: there the condition
 is "no cache yet", which every fresh start has for a second before the models arrive. A refresh aborted by teardown
 reports nothing. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the

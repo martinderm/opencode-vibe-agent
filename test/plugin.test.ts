@@ -32,6 +32,7 @@ import {
   catalogPublishLine,
   catalogueFromCache,
   catalogueRefresh,
+  discoveryContext,
   discoveryFailureLine,
   discoveryFailureLog,
   discoveryInput,
@@ -55,6 +56,8 @@ import {
 } from "../src/plugin.ts"
 import type { CatalogModel } from "../src/catalog.ts"
 import type { Runtime } from "../src/runtime/locate.ts"
+import { Notifier } from "../src/notify.ts"
+import type { ToastOptions } from "../src/notify.ts"
 import { VibeLanguageModel, providerOptions } from "../src/model/language-model.ts"
 import { register } from "../src/runtime/router.ts"
 import { parts, text, userPrompt, harness, waitFor, type Harness } from "./lib/harness.ts"
@@ -568,6 +571,60 @@ describe("a failed discovery reports itself", () => {
     // that names no reason is as invisible as no line at all.
     expect(discoveryFailureLog(new Error(message), false)).toBe("discovery.failed no reason reported")
   })
+
+  test("an access-denied discovery failure keeps the error and names the relevant paths", () => {
+    const env = {
+      VIBE_HOME: "C:\\Users\\dagobert-ai\\.vibe",
+      XDG_CONFIG_HOME: "D:\\users\\dagobert\\.opencode\\config",
+      XDG_DATA_HOME: "D:\\users\\dagobert\\.opencode\\data",
+    }
+    const context = discoveryContext(env, "C:\\Users\\dagobert-ai")
+    const error = new Error(
+      "vibe-acp session/new failed: Windows denies this account access to " +
+        "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc",
+    )
+    const line = discoveryFailureLog(error, false, context)
+    expect(line).toContain("discovery.failed")
+    expect(line).toContain("Windows denies this account access")
+    expect(line).toContain("plugin temp C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
+    expect(line).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
+    expect(line).toContain("settings D:\\users\\dagobert\\.opencode\\config\\opencode\\vibe-agent.json")
+    expect(line).toContain("plugin log D:\\users\\dagobert\\.opencode\\data\\opencode\\log\\opencode-vibe-agent.log")
+  })
+
+  test("failed and empty discovery are surfaced error notices, not log-only lines", () => {
+    const env = {
+      VIBE_HOME: "C:\\Users\\dagobert-ai\\.vibe",
+      XDG_CONFIG_HOME: "D:\\users\\dagobert\\.opencode\\config",
+      XDG_DATA_HOME: "D:\\users\\dagobert\\.opencode\\data",
+    }
+    const context = discoveryContext(env, "C:\\Users\\dagobert-ai")
+    const shown: ToastOptions[] = []
+    const lines: string[] = []
+    const notifier = new Notifier({
+      surface: { show: (options) => shown.push(options) },
+      write: (line) => lines.push(line),
+    })
+    const denied = new Error(
+      "vibe-acp session/new failed: Windows denies this account access to " +
+        "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc",
+    )
+    const failure = discoveryFailureLog(denied, false, context)
+    if (failure === undefined) throw new Error("a real failure must produce a notice")
+    expect(notifier.notify("error", failure)).toBe(true)
+    expect(notifier.notify("error", catalogEmptyLine(context))).toBe(true)
+    expect(lines).toHaveLength(2)
+    expect(lines[0]).toContain("[vibe-agent] discovery.failed")
+    expect(lines[1]).toContain("[vibe-agent] catalog.empty")
+    expect(shown).toHaveLength(2)
+    expect(shown.map((toast) => toast.variant)).toEqual(["error", "error"])
+    expect(shown[0]?.duration).toBe(20_000)
+    expect(shown[0]?.message).toContain("Windows denies this account access")
+    expect(shown[0]?.message).toContain("plugin temp C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
+    expect(shown[0]?.message).toContain("vibe-agent.json")
+    expect(shown[1]?.message).toContain("catalog.empty discovery returned no models")
+    expect(shown[1]?.message).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
+  })
 })
 
 describe("a refresh reports what it published", () => {
@@ -577,6 +634,11 @@ describe("a refresh reports what it published", () => {
     expect(catalogEmptyLine()).toBe(
       "catalog.empty discovery returned no models; the provider keeps the model list it had",
     )
+    expect(
+      catalogEmptyLine(
+        "profile C:\\Users\\dagobert-ai; vibe home C:\\Users\\dagobert-ai\\.vibe; catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json",
+      ),
+    ).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
   })
 
   test("a catalogue that could not be published carries its reason", () => {

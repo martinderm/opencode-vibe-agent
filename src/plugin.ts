@@ -16,6 +16,8 @@
 // evaluates rules itself.
 
 import { randomUUID } from "node:crypto"
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { fileURLToPath } from "node:url"
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
 import { Session } from "@opencode/schema/session"
@@ -62,7 +64,7 @@ import { VibeLanguageModel } from "./model/language-model.ts"
 import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
 import { readPrices } from "./model/pricing.ts"
 import { sanitize } from "./redact.ts"
-import { LogFile } from "./log.ts"
+import { LOG_FILE, LogFile, logDirectory } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
 import {
   canonicalPath,
@@ -607,6 +609,7 @@ export default Plugin.define({
       // controller is aborted by the finalizer above (which also joins it).
       const refresh = Effect.gen(function* () {
         if (runtime === undefined) return
+        const context = discoveryContext(env)
         const discovered = yield* Effect.promise(() =>
           discover(discoveryInput({ binary: runtime.binary, args, containment, env, signal: discovery.signal }))
             // A refresh that fails publishes no provider and therefore no route, and the
@@ -618,7 +621,7 @@ export default Plugin.define({
               return found
             })
             .catch((error: unknown) => {
-              const line = discoveryFailureLog(error, discovery.signal.aborted)
+              const line = discoveryFailureLog(error, discovery.signal.aborted, context)
               if (line !== undefined) notifier.notify("error", line)
               throw error
             }),
@@ -628,7 +631,7 @@ export default Plugin.define({
         // a discovery that ran and named none. Activation cannot report it, because there
         // the same condition is "no cache yet", which is the ordinary first start.
         if (next === undefined) {
-          notifier.notify("error", catalogEmptyLine())
+          notifier.notify("error", catalogEmptyLine(context))
           return
         }
         catalog = [...next.row.models]
@@ -699,6 +702,32 @@ export function discoveryInput(input: {
 }
 
 /**
+ * The paths a failed or empty discovery needs to name for the user to repair it.
+ * Paths are returned as a sentence fragment; callers append it after sanitising the
+ * child's failure, so the error code/path survives redaction of token-shaped names.
+ */
+export function discoveryContext(
+  env: NodeJS.ProcessEnv = process.env,
+  home: string = homedir(),
+): string {
+  const vibeHome = env.VIBE_HOME || join(home, ".vibe")
+  const catalog = join(vibeHome, "model_catalog_cache.json")
+  const pluginTemp = join(vibeHome, "logs", "session", "plugins", "tmp")
+  const settings = settingsPath(env, home)
+  const log = join(logDirectory(env, home), LOG_FILE)
+  return (
+    `profile ${home}; vibe home ${vibeHome}; catalog cache ${catalog}; ` +
+    `plugin temp ${pluginTemp}; settings ${settings}; plugin log ${log}`
+  )
+}
+
+function withDiscoveryContext(line: string, context?: string): string {
+  if (!context) return line
+  const detail = sanitize(context, 400)
+  return detail.length === 0 ? line : `${line}; ${detail}`
+}
+
+/**
  * What a refresh reports when discovery fails (ARCHITECTURE §3.7). A refresh aborted
  * by teardown is rejected with the same shape as a broken child — the finalizer aborts
  * the signal and discovery throws "stopped" — so a stopped discovery reports nothing:
@@ -706,11 +735,11 @@ export function discoveryInput(input: {
  * is reported with its cleanup cause, because a failed refresh publishes no provider
  * and therefore leaves no other trace.
  */
-export function discoveryFailureLine(error: unknown, stopped: boolean): string | undefined {
+export function discoveryFailureLine(error: unknown, stopped: boolean, context?: string): string | undefined {
   if (stopped) return undefined
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
-  return `${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+  return withDiscoveryContext(`${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`, context)
 }
 
 /**
@@ -722,7 +751,7 @@ export function discoveryFailureLine(error: unknown, stopped: boolean): string |
  * around the refresh. A reason that is empty or only whitespace counts as unreadable
  * too: `new Error("")` would otherwise log `discovery.failed ` and name nothing.
  */
-export function discoveryFailureLog(cause: unknown, stopped: boolean): string | undefined {
+export function discoveryFailureLog(cause: unknown, stopped: boolean, context?: string): string | undefined {
   if (stopped) return undefined
   let line: string | undefined
   try {
@@ -732,8 +761,8 @@ export function discoveryFailureLog(cause: unknown, stopped: boolean): string | 
     // decides what is printable and never throws in turn.
     line = undefined
   }
-  if (line !== undefined && line.slice(FAILED.length).trim().length > 0) return line
-  return `${FAILED}${failureText(cause)}`
+  if (line !== undefined && line.slice(FAILED.length).trim().length > 0) return withDiscoveryContext(line, context)
+  return withDiscoveryContext(`${FAILED}${failureText(cause)}`, context)
 }
 
 /**
@@ -751,8 +780,11 @@ function failureText(cause: unknown): string {
  * the reason activation cannot report it: there the same condition is "no cache yet",
  * which every fresh start has for a second before the models arrive.
  */
-export function catalogEmptyLine(): string {
-  return "catalog.empty discovery returned no models; the provider keeps the model list it had"
+export function catalogEmptyLine(context?: string): string {
+  return withDiscoveryContext(
+    "catalog.empty discovery returned no models; the provider keeps the model list it had",
+    context,
+  )
 }
 
 /**
