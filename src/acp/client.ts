@@ -21,7 +21,7 @@ import type { ChildProcess } from "node:child_process"
 import type { CreateElicitationRequest, CreateElicitationResponse } from "@agentclientprotocol/sdk"
 import { client as acpClient, ndJsonStream, PROTOCOL_VERSION } from "@agentclientprotocol/sdk"
 import { CLIENT_INFO } from "../config.ts"
-import { Tail, sanitize } from "../redact.ts"
+import { Tail, sanitize, sanitizePreservingPaths } from "../redact.ts"
 import { spawn, stop, type SpawnSeam, type Teardown } from "../runtime/process.ts"
 import type { McpServerEntry } from "./bridge.ts"
 
@@ -700,7 +700,7 @@ export function levelId(options: ReadonlyArray<ConfigOption>): string {
  */
 function translate(method: string, error: unknown, stderr = ""): Error {
   const value = error as { code?: number; message?: string; data?: unknown }
-  const text = sanitize(value?.message ?? error, 600)
+  const text = sanitizePreservingPaths(value?.message ?? error, 600)
   if (/missing api key|not signed in|unauthorized|credential/i.test(text)) {
     return new AuthError(
       `Mistral Vibe is not signed in (${text}). Run the official setup once, then retry: ` +
@@ -709,7 +709,7 @@ function translate(method: string, error: unknown, stderr = ""): Error {
   }
   const suffix = text.length === 0 ? "" : `: ${text}`
   const detail = stderr.length === 0 ? "" : ` [stderr: ${stderr}]`
-  const wrapped = new Error(sanitize(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
+  const wrapped = new Error(sanitizePreservingPaths(`vibe-acp ${method} failed${suffix}${detail}`, 1_200))
   // The code is what `PRE_ADMISSION` and `refusedBeforeAdmission` read to decide whether a
   // turn ran. `error.data` is read by nothing, and the ACP SDK notes it can carry MCP
   // environment and header values, so it is never copied into an Error the host keeps.

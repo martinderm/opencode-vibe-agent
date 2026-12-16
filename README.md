@@ -948,8 +948,11 @@ One line is printed at every activation whatever `VIBE_AGENT_DEBUG` says: `runti
 is otherwise silent: one `discovery.failed` line carrying the reason and its cleanup cause, or a bounded reason for an
 error shape it cannot read; `catalog.empty` when discovery returned no models, so the list the cache held stays as it
 was; and `catalog.failed` when a discovered catalogue could not be written, or the provider could not be reloaded after
-it. A refresh aborted by teardown reports nothing, and a settings file with an entry the plugin could not use is one line
-naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to write
+it. `discovery.failed` and `catalog.empty` keep path-shaped spans such as a Windows access-denied blob path verbatim and
+append the diagnostic paths (profile, Vibe home, catalog cache, plugin temp, settings, plugin log) untruncated, so the
+user can repair the exact path a notice names. An unexpected defect inside a catalogue refresh reports
+`refresh.failed <reason>`. A refresh aborted by teardown reports nothing, and a settings file with an entry the plugin
+could not use is one line naming the file. Set `VIBE_AGENT_DEBUG=1` in the OpenCode process environment to write
 one line per lifecycle event as well (`child.started`, `session.created|loaded|reused`, `config.selected`,
 `permission.answered`, `turn.fenced`, `turn.orphaned`, `turn.orphan_retry`, `turn.orphan_update`, `session.retired`,
 `tools.received`,

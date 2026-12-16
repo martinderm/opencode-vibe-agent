@@ -579,13 +579,15 @@ catalogue. A runtime that names no levels on the entry is still made current and
 the model the session is already on, and one round trip for each other model that advertises none. `CATALOG_VERSION` is bumped whenever the shape changes, so a cache
 written without limits is discarded instead of served. The refresh publishes no provider when it fails, and its own catch
 is silent, so each way it can end without a published catalogue reports itself in exactly one line. A failure reports
-`discovery.failed` with the failure and its cleanup cause, or a bounded `sanitize(cause, 400)` for a shape it cannot
+`discovery.failed` with the failure and its cleanup cause, or a bounded `sanitizePreservingPaths(cause, 400)` for a shape it cannot
 read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
-as unreadable, because a line that names nothing is as invisible as no line. A discovery that returns no model reports
+as unreadable, because a line that names nothing is as invisible as no line. Path-shaped spans stay verbatim while named
+secrets and other tokens are redacted. A discovery that returns no model reports
 `catalog.empty` and leaves the list the cache already held, and a catalogue that cannot be persisted, or a provider that
 cannot be reloaded after a successful discovery, reports `catalog.failed`. Both `discovery.failed` and `catalog.empty`
 carry the diagnostic paths (profile, Vibe home, catalog cache, plugin temp, settings, plugin log) beside the error, so a
-Windows access denial names the path the user has to repair. Activation reports neither: there the condition
+Windows access denial names the path the user has to repair. An unexpected defect in the refresh fiber reports
+`refresh.failed` with its reason instead of vanishing into the silent catch. Activation reports neither: there the condition
 is "no cache yet", which every fresh start has for a second before the models arrive. A refresh aborted by teardown
 reports nothing. A scratch directory that cannot be removed is reported as `discovery.cleanup` and costs no
 catalogue: on Windows a background child that inherited the directory as its cwd makes the removal throw `EBUSY`, and the

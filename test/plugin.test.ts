@@ -35,6 +35,7 @@ import {
   discoveryContext,
   discoveryFailureLine,
   discoveryFailureLog,
+  refreshFailureLine,
   discoveryInput,
   modelInfo,
   modelRequest,
@@ -586,10 +587,20 @@ describe("a failed discovery reports itself", () => {
     const line = discoveryFailureLog(error, false, context)
     expect(line).toContain("discovery.failed")
     expect(line).toContain("Windows denies this account access")
+    expect(line).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
     expect(line).toContain("plugin temp C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
     expect(line).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
     expect(line).toContain("settings D:\\users\\dagobert\\.opencode\\config\\opencode\\vibe-agent.json")
     expect(line).toContain("plugin log D:\\users\\dagobert\\.opencode\\data\\opencode\\log\\opencode-vibe-agent.log")
+    // Context paths are not silently truncated at the old 400-char sanitize cap.
+    const longContext = discoveryContext({ VIBE_HOME: "C:\\Users\\dagobert-ai\\.vibe", XDG_CONFIG_HOME: "D:\\users\\dagobert\\.opencode\\config", XDG_DATA_HOME: "D:\\users\\dagobert\\.opencode\\data" }, "C:\\Users\\dagobert-ai")
+    expect(discoveryFailureLog(error, false, longContext)).toContain("plugin log D:\\users\\dagobert\\.opencode\\data\\opencode\\log\\opencode-vibe-agent.log")
+  })
+
+  test("an unexpected refresh defect produces a visible error line with the path", () => {
+    const line = refreshFailureLine(new Error("could not read C:\\Users\\dagobert-ai\\.vibe\\logs\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"))
+    expect(line).toContain("refresh.failed")
+    expect(line).toContain("tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc")
   })
 
   test("failed and empty discovery are surfaced error notices, not log-only lines", () => {
@@ -620,6 +631,7 @@ describe("a failed discovery reports itself", () => {
     expect(shown.map((toast) => toast.variant)).toEqual(["error", "error"])
     expect(shown[0]?.duration).toBe(20_000)
     expect(shown[0]?.message).toContain("Windows denies this account access")
+    expect(shown[0]?.message).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
     expect(shown[0]?.message).toContain("plugin temp C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
     expect(shown[0]?.message).toContain("vibe-agent.json")
     expect(shown[1]?.message).toContain("catalog.empty discovery returned no models")

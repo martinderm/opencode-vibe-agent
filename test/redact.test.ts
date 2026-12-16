@@ -4,7 +4,7 @@
 // path can leak into a message the host shows. Both go through `sanitize`.
 
 import { describe, expect, test } from "bun:test"
-import { Tail, sanitize } from "../src/redact.ts"
+import { Tail, sanitize, sanitizePreservingPaths } from "../src/redact.ts"
 
 describe("sanitize", () => {
   test("it caps a long message", () => {
@@ -74,6 +74,27 @@ describe("sanitize", () => {
       },
     }
     expect(sanitize(hostile)).toContain("unprintable")
+  })
+})
+
+describe("sanitizePreservingPaths", () => {
+  test("keeps a token-shaped blob path intact while still redacting other tokens", () => {
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const text = `Windows denies this account access to ${blob} (token ${"A".repeat(40)})`
+    const cleaned = sanitizePreservingPaths(text)
+    expect(cleaned).toContain(blob)
+    expect(cleaned).toContain("token [redacted]")
+  })
+
+  test("keeps POSIX paths and still strips control characters", () => {
+    const path = "/usr/local/home/user/.vibe/logs/session/plugins/tmp/blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const cleaned = sanitizePreservingPaths(`denied ${path}\u0000\u001b`)
+    expect(cleaned).toBe(`denied ${path}`)
+  })
+
+  test("a path with spaces is stopped at whitespace but its full prefix remains", () => {
+    const cleaned = sanitizePreservingPaths("denied C:\\Users\\name with space\\file.txt")
+    expect(cleaned).toContain("C:\\Users\\name")
   })
 })
 

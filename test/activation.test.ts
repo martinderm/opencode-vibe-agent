@@ -155,6 +155,32 @@ async function activate(options: PluginOptions, rpc?: Domain): Promise<Activatio
   return { exit, lines: written.slice(first) }
 }
 
+/**
+ * Runs the real activation while keeping its scope open until the asynchronous
+ * catalogue refresh has reached its notice (or the timeout expires), then closes the scope.
+ */
+async function activateWithRefresh(
+  options: PluginOptions,
+  rpc: Domain,
+  isDone: () => boolean,
+  timeoutMs = 5000,
+): Promise<Activation> {
+  const first = written.length
+  const exit = await Effect.runPromiseExit(
+    Effect.scoped(
+      Effect.gen(function* () {
+        yield* plugin.effect(context(options, rpc))
+        const deadline = Date.now() + timeoutMs
+        while (!isDone() && Date.now() < deadline) {
+          yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)))
+        }
+        yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 100)))
+      }),
+    ),
+  )
+  return { exit, lines: written.slice(first) }
+}
+
 /** One tick of the host's own loop, for an emit the activation forked. */
 function settled(): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, 0))
@@ -167,6 +193,30 @@ const QUIET = { binary: 42, prestart: false, hostTools: null } as const
 // whatever the machine running the suite has there.
 const directory = mkdtempSync(join(tmpdir(), "vibe-activation-"))
 const settingsFile = join(directory, "vibe-agent.json")
+const refreshAgentFile = join(directory, "fake-acp-refresh.mjs")
+writeFileSync(
+  refreshAgentFile,
+  [
+    'import { createInterface } from "node:readline"',
+    "const mode = process.argv[2] || 'failure'",
+    "const send = (value) => process.stdout.write(JSON.stringify(value) + '\\n')",
+    "const rl = createInterface({ input: process.stdin })",
+    "rl.on('line', (line) => {",
+    "  if (!line.trim()) return",
+    "  const msg = JSON.parse(line)",
+    "  if (msg.method === 'initialize') { send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }); return }",
+    "  if (msg.method === 'session/new') {",
+    "    if (mode === 'failure') send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'vibe-acp session/new failed: Windows denies this account access to C:\\\\Users\\\\dagobert-ai\\\\.vibe\\\\logs\\\\session\\\\plugins\\\\tmp\\\\blob-7e11bbf5825c117f-4e43075fc79576dc' } })",
+    "    else send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: null, options: [] }] } })",
+    "    return",
+    "  }",
+    "  if (msg.method === 'session/set_config_option') send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } })",
+    "})",
+    "rl.on('close', () => process.exit(0))",
+    "",
+  ].join("\n"),
+  "utf8",
+)
 const previous = process.env.OPENCODE_CONFIG_DIR
 
 beforeAll(() => {
@@ -227,6 +277,60 @@ describe("what activation publishes", () => {
     const answered = await rig.pending()
     expect(answered.notices.filter((entry) => entry.message === message)).toHaveLength(1)
     expect(answered.notices.map((entry) => entry.id)).toContain(noticeId("warning", message))
+  })
+})
+
+describe("the refresh path publishes discovery notices", () => {
+  test("an access-denied discovery is a surfaced error notice with the exact path", async () => {
+    rmSync(settingsFile, { force: true })
+    const rig = domain()
+    const options = {
+      binary: process.execPath,
+      args: [refreshAgentFile, "failure"],
+      prestart: false,
+      hostTools: null,
+    }
+    const { exit, lines } = await activateWithRefresh(
+      options,
+      rig.domain,
+      () => rig.published.some((entry) => entry.data.message.startsWith("discovery.failed")),
+    )
+    expect(exit._tag).toBe("Success")
+    const notice = rig.published.find((entry) => entry.data.message.startsWith("discovery.failed"))
+    expect(notice?.data.level).toBe("error")
+    expect(notice?.data.message).toContain("Windows denies this account access")
+    expect(notice?.data.message).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
+    expect(notice?.data.message).toContain("plugin temp")
+    expect(lines.some((line) => line.includes("[vibe-agent] discovery.failed") && line.includes("blob-7e11bbf5825c117f-4e43075fc79576dc"))).toBe(true)
+    const pending = await rig.pending()
+    expect(pending.notices.some((entry) => entry.message === notice?.data.message)).toBe(true)
+    expect(pending.notices.find((entry) => entry.message === notice?.data.message)?.level).toBe("error")
+  })
+
+  test("an empty discovery is a surfaced error notice naming the catalog/settings paths", async () => {
+    rmSync(settingsFile, { force: true })
+    const rig = domain()
+    const options = {
+      binary: process.execPath,
+      args: [refreshAgentFile, "empty"],
+      prestart: false,
+      hostTools: null,
+    }
+    const { exit, lines } = await activateWithRefresh(
+      options,
+      rig.domain,
+      () => rig.published.some((entry) => entry.data.message.startsWith("catalog.empty")),
+    )
+    expect(exit._tag).toBe("Success")
+    const notice = rig.published.find((entry) => entry.data.message.startsWith("catalog.empty"))
+    expect(notice?.data.level).toBe("error")
+    expect(notice?.data.message).toContain("discovery returned no models")
+    expect(notice?.data.message).toContain("catalog cache")
+    expect(notice?.data.message).toContain("model_catalog_cache.json")
+    expect(notice?.data.message).toContain("vibe-agent.json")
+    expect(lines.some((line) => line.includes("[vibe-agent] catalog.empty"))).toBe(true)
+    const pending = await rig.pending()
+    expect(pending.notices.some((entry) => entry.message === notice?.data.message)).toBe(true)
   })
 })
 

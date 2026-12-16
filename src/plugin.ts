@@ -63,7 +63,7 @@ import { mayAdopt, titleRequest } from "./title.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
 import { readPrices } from "./model/pricing.ts"
-import { sanitize } from "./redact.ts"
+import { CONTROL, sanitize, sanitizePreservingPaths } from "./redact.ts"
 import { LOG_FILE, LogFile, logDirectory } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
 import {
@@ -607,6 +607,7 @@ export default Plugin.define({
 
       // A refresh that starts after teardown must not spawn a child, so the
       // controller is aborted by the finalizer above (which also joins it).
+      let discoveryNotified = false
       const refresh = Effect.gen(function* () {
         if (runtime === undefined) return
         const context = discoveryContext(env)
@@ -622,7 +623,10 @@ export default Plugin.define({
             })
             .catch((error: unknown) => {
               const line = discoveryFailureLog(error, discovery.signal.aborted, context)
-              if (line !== undefined) notifier.notify("error", line)
+              if (line !== undefined) {
+                discoveryNotified = true
+                notifier.notify("error", line)
+              }
               throw error
             }),
         )
@@ -655,7 +659,17 @@ export default Plugin.define({
         if (Exit.isFailure(published) && (Cause.hasFails(published.cause) || Cause.hasDies(published.cause))) {
           notifier.notify("error", catalogPublishLine(Cause.squash(published.cause)))
         }
-      }).pipe(Effect.catchCause(() => Effect.void))
+      }).pipe(
+        Effect.catchCause((cause) => {
+          // A discovery failure was already reported as discovery.failed; an unexpected
+          // defect in catalogueRefresh/readLimits or another refresh step must not vanish
+          // into the silent catch (ARCHITECTURE §3.7).
+          if (!discovery.signal.aborted && !discoveryNotified) {
+            notifier.notify("error", refreshFailureLine(Cause.squash(cause)))
+          }
+          return Effect.void
+        }),
+      )
       // Only a missing or stale cache is refreshed; a fresh one is served as is. The spare
       // starts after that fiber finishes rather than beside it: discovery boots a runtime of
       // its own, and two Python cold starts at once only make each other slower (§3.1).
@@ -723,8 +737,14 @@ export function discoveryContext(
 
 function withDiscoveryContext(line: string, context?: string): string {
   if (!context) return line
-  const detail = sanitize(context, 400)
+  const detail = context.replace(CONTROL, "").trim()
   return detail.length === 0 ? line : `${line}; ${detail}`
+}
+
+/** The line a refresh logs for an unexpected defect it did not already report as discovery.failed (§3.7). */
+export function refreshFailureLine(error: unknown): string {
+  const text = sanitizePreservingPaths(error, 400).trim()
+  return `refresh.failed ${text.length === 0 ? "no reason reported" : text}`
 }
 
 /**
@@ -739,7 +759,10 @@ export function discoveryFailureLine(error: unknown, stopped: boolean, context?:
   if (stopped) return undefined
   const reason = error instanceof Error ? error.message : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
-  return withDiscoveryContext(`${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`, context)
+  return withDiscoveryContext(
+    `${FAILED}${sanitizePreservingPaths(cause ? `${reason} <- ${cause}` : reason)}`,
+    context,
+  )
 }
 
 /**
@@ -770,7 +793,7 @@ export function discoveryFailureLog(cause: unknown, stopped: boolean, context?: 
  * nothing printable in it still reports that it happened.
  */
 function failureText(cause: unknown): string {
-  const text = sanitize(cause, 400).trim()
+  const text = sanitizePreservingPaths(cause, 400).trim()
   return text.length === 0 ? "no reason reported" : text
 }
 
