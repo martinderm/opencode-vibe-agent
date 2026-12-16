@@ -59,6 +59,10 @@ describe("sanitize", () => {
     }
   })
 
+  test("URL userinfo passwords are redacted", () => {
+    expect(sanitize("https://user:SuperSecretPassw0rd@host/x")).toBe("https://user:[redacted]@host/x")
+  })
+
   test("control sequences are stripped", () => {
     expect(sanitize("ok\u0000\u001b\n\r")).toBe("ok\n\r")
   })
@@ -86,15 +90,29 @@ describe("sanitizePreservingPaths", () => {
     expect(cleaned).toContain("token [redacted]")
   })
 
-  test("keeps POSIX paths and still strips control characters", () => {
-    const path = "/usr/local/home/user/.vibe/logs/session/plugins/tmp/blob-7e11bbf5825c117f-4e43075fc79576dc"
-    const cleaned = sanitizePreservingPaths(`denied ${path}\u0000\u001b`)
-    expect(cleaned).toBe(`denied ${path}`)
+  test("keeps a Windows path only up to whitespace and redacts a token after it", () => {
+    const token = `blob-${"a".repeat(40)}`
+    const cleaned = sanitizePreservingPaths(`denied C:\\Users\\name with space\\${token}`)
+    expect(cleaned).toBe("denied C:\\Users\\name with space\\[redacted]")
   })
 
-  test("a path with spaces is stopped at whitespace but its full prefix remains", () => {
-    const cleaned = sanitizePreservingPaths("denied C:\\Users\\name with space\\file.txt")
-    expect(cleaned).toContain("C:\\Users\\name")
+  test("URL query and userinfo credentials are not bypassed by path preservation", () => {
+    const api = sanitizePreservingPaths(
+      "GET https://api.mistral.ai/v1/models?api_key=sk-abc123def456 failed",
+    )
+    expect(api).toContain("api_key=[redacted]")
+    expect(api).not.toContain("sk-abc123def456")
+    const userinfo = sanitizePreservingPaths("connect https://user:SuperSecretPassw0rd@host/x failed")
+    expect(userinfo).toBe("connect https://user:[redacted]@host/x failed")
+  })
+
+  test("redacts POSIX paths and bare slash tokens like ordinary opaque tokens", () => {
+    const bare = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    expect(sanitizePreservingPaths(`x /${bare} y`)).toBe("x [redacted] y")
+    const posix = "/usr/local/home/user/.vibe/logs/session/plugins/tmp/blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const cleaned = sanitizePreservingPaths(`denied ${posix}\u0000\u001b`)
+    expect(cleaned).not.toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
+    expect(cleaned).toContain("[redacted]")
   })
 })
 

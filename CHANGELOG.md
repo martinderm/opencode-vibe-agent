@@ -8,12 +8,14 @@ All notable changes to this project are documented here. The format follows
 
 ### Fixed
 
-- **Failed and empty catalog discovery notices keep the exact path and diagnostic locations.** Discovery errors are
-  sanitized with path-shaped spans preserved, so a Windows access denial keeps the full blob path instead of redacting
-  its token-shaped file name, and `discovery.failed` / `catalog.empty` append the profile, Vibe home, catalog cache,
-  plugin temp, settings and plugin log paths without the old 400-character truncation. Both remain surfaced error
-  notices (toast and notice log), and an unexpected refresh defect is now reported as `refresh.failed` instead of being
-  swallowed by the refresh fiber's silent catch.
+- **Failed and empty catalog discovery notices keep the exact Windows path and diagnostic locations.** Discovery errors
+  are sanitized with Windows drive paths preserved, so a Windows access denial keeps the full blob path instead of
+  redacting its token-shaped file name, while POSIX paths, URL userinfo passwords, query credentials and bare slash
+  tokens stay under the ordinary redaction rules. `discovery.failed` / `catalog.empty` append the profile, Vibe home,
+  catalog cache, plugin temp, settings and plugin log paths without the old 400-character truncation. Both remain
+  surfaced error notices (toast and notice log), and an unexpected refresh defect is now reported as `refresh.failed`
+  instead of being swallowed by the refresh fiber's silent catch. ACP error translation (`translate`) keeps using the
+  standard `sanitize` boundary.
 
 ### Changed
 

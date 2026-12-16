@@ -164,12 +164,14 @@ async function activateWithRefresh(
   rpc: Domain,
   isDone: () => boolean,
   timeoutMs = 5000,
+  afterActivate?: () => void,
 ): Promise<Activation> {
   const first = written.length
   const exit = await Effect.runPromiseExit(
     Effect.scoped(
       Effect.gen(function* () {
         yield* plugin.effect(context(options, rpc))
+        afterActivate?.()
         const deadline = Date.now() + timeoutMs
         while (!isDone() && Date.now() < deadline) {
           yield* Effect.promise(() => new Promise<void>((resolve) => setTimeout(resolve, 50)))
@@ -207,7 +209,8 @@ writeFileSync(
     "  if (msg.method === 'initialize') { send({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: 1, agentCapabilities: {} } }); return }",
     "  if (msg.method === 'session/new') {",
     "    if (mode === 'failure') send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: 'vibe-acp session/new failed: Windows denies this account access to C:\\\\Users\\\\dagobert-ai\\\\.vibe\\\\logs\\\\session\\\\plugins\\\\tmp\\\\blob-7e11bbf5825c117f-4e43075fc79576dc' } })",
-    "    else send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: null, options: [] }] } })",
+    "    const options = mode === 'empty' ? [] : [{ value: 'model-a', name: 'Model A' }]",
+    "    send({ jsonrpc: '2.0', id: msg.id, result: { sessionId: 's1', configOptions: [{ id: 'model', currentValue: 'model-a', options }] } })",
     "    return",
     "  }",
     "  if (msg.method === 'session/set_config_option') send({ jsonrpc: '2.0', id: msg.id, result: { configOptions: [] } })",
@@ -281,7 +284,7 @@ describe("what activation publishes", () => {
 })
 
 describe("the refresh path publishes discovery notices", () => {
-  test("an access-denied discovery is a surfaced error notice with the exact path", async () => {
+  test("an access-denied discovery is a surfaced error notice with the plugin temp path and blob name", async () => {
     rmSync(settingsFile, { force: true })
     const rig = domain()
     const options = {
@@ -299,9 +302,10 @@ describe("the refresh path publishes discovery notices", () => {
     const notice = rig.published.find((entry) => entry.data.message.startsWith("discovery.failed"))
     expect(notice?.data.level).toBe("error")
     expect(notice?.data.message).toContain("Windows denies this account access")
+    expect(notice?.data.message).toContain("C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
     expect(notice?.data.message).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
     expect(notice?.data.message).toContain("plugin temp")
-    expect(lines.some((line) => line.includes("[vibe-agent] discovery.failed") && line.includes("blob-7e11bbf5825c117f-4e43075fc79576dc"))).toBe(true)
+    expect(lines.some((line) => line.includes("[vibe-agent] discovery.failed") && line.includes("Windows denies this account access"))).toBe(true)
     const pending = await rig.pending()
     expect(pending.notices.some((entry) => entry.message === notice?.data.message)).toBe(true)
     expect(pending.notices.find((entry) => entry.message === notice?.data.message)?.level).toBe("error")
@@ -332,6 +336,50 @@ describe("the refresh path publishes discovery notices", () => {
     const pending = await rig.pending()
     expect(pending.notices.some((entry) => entry.message === notice?.data.message)).toBe(true)
   })
+
+  test("a defect in the refresh fibre is surfaced as refresh.failed with its path", async () => {
+    rmSync(settingsFile, { force: true })
+    const rig = domain()
+    const realNow = Date.now
+    let thrown = false
+    const clockSpy = spyOn(Date, "now")
+    try {
+      const options = {
+        binary: process.execPath,
+        args: [refreshAgentFile, "success"],
+        prestart: false,
+        hostTools: null,
+      }
+      const { exit, lines } = await activateWithRefresh(
+        options,
+        rig.domain,
+        () => rig.published.some((entry) => entry.data.message.startsWith("refresh.failed")),
+        5000,
+        () => {
+          clockSpy.mockImplementation(() => {
+            const caller = (new Error().stack ?? "").split("\n")[3] ?? ""
+            if (!thrown && caller.includes("plugin.ts")) {
+              thrown = true
+              throw new Error(
+                "refresh defect C:\\Users\\dagobert-ai\\.vibe\\logs\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc",
+              )
+            }
+            return realNow()
+          })
+        },
+      )
+      expect(exit._tag).toBe("Success")
+      const notice = rig.published.find((entry) => entry.data.message.startsWith("refresh.failed"))
+      expect(notice?.data.level).toBe("error")
+      expect(notice?.data.message).toContain("refresh defect")
+      expect(notice?.data.message).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
+      expect(lines.some((line) => line.includes("[vibe-agent] refresh.failed"))).toBe(true)
+      const pending = await rig.pending()
+      expect(pending.notices.some((entry) => entry.message === notice?.data.message)).toBe(true)
+    } finally {
+      clockSpy.mockRestore()
+    }
+  }, 15_000)
 })
 
 describe("a plugin option that is refused", () => {

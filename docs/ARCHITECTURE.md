@@ -581,8 +581,12 @@ written without limits is discarded instead of served. The refresh publishes no 
 is silent, so each way it can end without a published catalogue reports itself in exactly one line. A failure reports
 `discovery.failed` with the failure and its cleanup cause, or a bounded `sanitizePreservingPaths(cause, 400)` for a shape it cannot
 read — a null-prototype rejection and a throwing `cause` getter included, and an empty or whitespace-only reason counted
-as unreadable, because a line that names nothing is as invisible as no line. Path-shaped spans stay verbatim while named
-secrets and other tokens are redacted. A discovery that returns no model reports
+as unreadable, because a line that names nothing is as invisible as no line. `sanitizePreservingPaths` preserves only
+Windows drive-letter paths (so a denied blob path stays actionable); POSIX paths, URL userinfo passwords, query
+credentials and other tokens are redacted like under `sanitize`. ACP error translation (`translate`) builds every host
+Error message with the standard `sanitize` boundary; the discovery boundary re-reads the child's raw diagnostic through
+`sanitizePreservingPaths` so a denied Windows path stays actionable without weakening other ACP errors. A discovery
+that returns no model reports
 `catalog.empty` and leaves the list the cache already held, and a catalogue that cannot be persisted, or a provider that
 cannot be reloaded after a successful discovery, reports `catalog.failed`. Both `discovery.failed` and `catalog.empty`
 carry the diagnostic paths (profile, Vibe home, catalog cache, plugin temp, settings, plugin log) beside the error, so a

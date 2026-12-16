@@ -56,6 +56,7 @@ import {
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
 import { compactSummary } from "./acp/compaction.ts"
+import { diagnosticText } from "./acp/client.ts"
 import type { RequestContent } from "./model/prompt.ts"
 import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
@@ -757,7 +758,13 @@ export function refreshFailureLine(error: unknown): string {
  */
 export function discoveryFailureLine(error: unknown, stopped: boolean, context?: string): string | undefined {
   if (stopped) return undefined
-  const reason = error instanceof Error ? error.message : String(error)
+  const rawDiagnostic = diagnosticText(error)
+  const reason =
+    rawDiagnostic !== undefined && rawDiagnostic.trim().length > 0
+      ? rawDiagnostic
+      : error instanceof Error
+        ? error.message
+        : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
   return withDiscoveryContext(
     `${FAILED}${sanitizePreservingPaths(cause ? `${reason} <- ${cause}` : reason)}`,
