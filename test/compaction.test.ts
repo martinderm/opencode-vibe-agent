@@ -120,6 +120,14 @@ function twoAsked(): Harness {
   })
 }
 
+/** A session that delivered `one`, and whose precompute covered exactly that. */
+async function observedOnly(): Promise<Harness> {
+  const h = scripted()
+  await h.drive({ prompt: userPrompt("one") })
+  await compacted(h, said("one"))
+  return h
+}
+
 /**
  * Runs the hook once, waits for its `/compact`, interrupts it, and returns the event after
  * the fallback has been written.
@@ -269,8 +277,20 @@ describe("answering the compaction", () => {
     expect(again.result?.summary).toContain("Vibe remembered one.")
     expect(again.result?.summary).toContain("Latest requests:")
     expect(again.result?.summary).toContain("- two")
+
+    // The host rebuilt the same message with part ids and provider options. Neither
+    // identifies the message, so the summary still covers it instead of a second `/compact`.
+    const rewritten = [
+      {
+        role: "user",
+        content: [{ type: "text" as const, text: "one", providerOptions: { cache: "warm" }, id: "part-2" }],
+      },
+    ] as unknown as ReadonlyArray<HookMessage>
+    const held = await compacted(h, rewritten)
+    expect(held.result?.summary).toBe("Vibe remembered one.")
+
     expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
-    expect(h.events.filter((entry) => entry.event === "compaction.reused")).toHaveLength(1)
+    expect(h.events.filter((entry) => entry.event === "compaction.reused")).toHaveLength(2)
     await h.dispose()
   })
 
@@ -393,6 +413,39 @@ describe("answering the compaction", () => {
     expect(h.prompts().some((prompt) => prompt.includes("two"))).toBe(true)
   }, 15_000)
 
+  test("a summary that arrived before the cancel does not release the queue early", async () => {
+    const h = harness(
+      {
+        turns: [[{ text: "a" }], [{ text: "b" }]],
+        // The summary reaches the hook, then the prompt holds and ignores the cancel: the
+        // old answer released the queue here, while this `/compact` still ran.
+        compact: { summary: "Vibe remembered one.", holdAfterSummary: true, deaf: true },
+      },
+      { cancelSettleMs: 100 },
+    )
+    await h.drive({ prompt: userPrompt("one") })
+
+    const event: HookEvent = { sessionID: "session-1", messages: said("one") }
+    const fiber = Effect.runFork(compactionAnswer(h.sessions)(event))
+    await waitFor(() =>
+      h.entries("compact-update").some((entry) => (entry.update as { status?: string }).status === "completed")
+        ? true
+        : undefined,
+    )
+
+    // Queued behind the interrupted compaction, so it must wait for the cancel to settle.
+    const queued = h.drive({ prompt: conversation("one", "two") })
+    await Effect.runPromise(Fiber.interrupt(fiber))
+    await waitFor(() => (event.result === undefined ? undefined : true))
+
+    // The summary that already arrived is still used, and the child that ignored the cancel
+    // is retired before the queued turn sends its prompt.
+    expect(event.result?.summary).toBe("Vibe remembered one.")
+    expect(text(await queued)).toBe("b")
+    expect(h.entries("recv").filter((entry) => entry.method === "initialize")).toHaveLength(2)
+    await h.dispose()
+  }, 15_000)
+
   test("an unparsed version is answered without a /compact", async () => {
     const h = harness(
       { turns: [[{ text: "a" }]], compact: { summary: "Vibe remembered one." } },
@@ -497,11 +550,44 @@ describe("lineage after a host compaction", () => {
     await h.dispose()
   })
 
+  test("a checkpoint that swallowed nothing continues in the same session", async () => {
+    // The background precompute covered exactly what Vibe was delivered. The request that
+    // applies the checkpoint carries only the checkpoint: no ask follows it, and nothing
+    // was swallowed, so the checkpoint itself is what the turn delivers.
+    const h = await observedOnly()
+
+    const turn = await h.drive({ prompt: conversation(CHECKPOINT) })
+    expect(text(turn)).toBe("b")
+    expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(1)
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(false)
+    // Vibe already holds the messages the checkpoint summarizes; the checkpoint is the one
+    // message this request adds.
+    expect(h.prompts().at(-1)).toContain("<conversation-checkpoint>")
+    expect(h.prompts().at(-1)).not.toContain("<opencode-transcript>")
+    await h.dispose()
+  })
+
   test("one checkpoint compacts Vibe once", async () => {
     const h = await continued()
     await h.drive({ prompt: conversation(CHECKPOINT, "two", "three") })
     expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
     expect(h.events.filter((entry) => entry.event === "session.compacted")).toHaveLength(1)
+    await h.dispose()
+  })
+
+  test("a checkpoint this session already delivered is not reported unplaced again", async () => {
+    // The host keeps opening with its checkpoint after the turn that carried it. That turn
+    // consumed the witness, so every later one plans `continues: false` — but it is a
+    // catch-up, not a restart, and a note that says the checkpoint could not be placed would
+    // report a problem this session does not have.
+    const h = await continued()
+    const before = h.events.filter((entry) => entry.event === "compaction.unplaced").length
+    await h.drive({ prompt: conversation(CHECKPOINT, "two", "three") })
+    await h.drive({ prompt: conversation(CHECKPOINT, "two", "three", "four") })
+    expect(h.events.filter((entry) => entry.event === "compaction.unplaced")).toHaveLength(before)
+    expect(h.events.some((entry) => entry.event === "session.restarted")).toBe(false)
+    expect(h.prompts().filter((prompt) => prompt === "/compact")).toHaveLength(1)
+    expect(h.prompts().at(-1)).toContain("four")
     await h.dispose()
   })
 
@@ -551,6 +637,10 @@ describe("lineage after a host compaction", () => {
     expect(h.entries("recv").filter((entry) => entry.method === "session/new")).toHaveLength(2)
     expect(h.prompts().at(-1)).toContain("<conversation-checkpoint>")
     expect(h.prompts().at(-1)).toContain("two")
+    // The line says why the checkpoint could not be placed.
+    expect(h.events.filter((entry) => entry.event === "compaction.unplaced").at(-1)?.data).toMatchObject({
+      reason: "not-witnessed",
+    })
     await h.dispose()
   })
 

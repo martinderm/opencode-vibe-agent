@@ -406,6 +406,8 @@ interface Script {
     readonly hold?: boolean
     /** Ignore `session/cancel` while held, as a runtime that drops it does. */
     readonly deaf?: boolean
+    /** Send the completed summary, then hold the prompt until cancelled or the fixture's bound. */
+    readonly holdAfterSummary?: boolean
   }
   /**
    * Hold the `_identity/read` answer until `_account/read` has been received, so a test can
@@ -708,6 +710,25 @@ const waiting = new Map<number, { resolve: (value: unknown) => void; reject: (er
 
 function send(message: Record<string, unknown>): void {
   process.stdout.write(JSON.stringify({ jsonrpc: "2.0", ...message }) + "\n")
+}
+
+/** Answers the cancelled `/compact` its own stop reason, as Vibe's handler does. */
+function compactCancelled(id: number | undefined): void {
+  promptServing = false
+  turnActive = false
+  send({ id, result: { stopReason: "cancelled" } })
+}
+
+/**
+ * Waits out one held `/compact` until a cancel arrives. The bound only keeps a broken
+ * client from leaving the fixture stuck; `true` is the cancel that ends the prompt.
+ */
+async function holdCompact(deaf: boolean | undefined): Promise<boolean> {
+  const end = Date.now() + 5_000
+  while ((deaf === true || !cancelled) && Date.now() < end) {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+  }
+  return cancelled
 }
 
 function notify(method: string, params: unknown): void {
@@ -1520,15 +1541,9 @@ async function handle(line: string): Promise<void> {
           )
           if (script.compact?.hold === true) {
             // Vibe holds a compaction whose client has not answered yet; the cancel is what
-            // ends it. The bound only keeps a broken client from leaving the fixture stuck.
-            const end = Date.now() + 5_000
-            while ((script.compact?.deaf === true || !cancelled) && Date.now() < end) {
-              await new Promise((resolve) => setTimeout(resolve, 10))
-            }
-            if (cancelled) {
-              promptServing = false
-              turnActive = false
-              send({ id, result: { stopReason: "cancelled" } })
+            // ends it.
+            if (await holdCompact(script.compact?.deaf)) {
+              compactCancelled(id)
               return
             }
           }
@@ -1571,6 +1586,15 @@ async function handle(line: string): Promise<void> {
               },
               sessionId,
             )
+          }
+          if (script.compact?.holdAfterSummary === true) {
+            // The summary has reached the capture, but the prompt is still in flight. A
+            // client that answers as soon as it has the text releases the session queue
+            // while this `/compact` still runs.
+            if (await holdCompact(script.compact?.deaf)) {
+              compactCancelled(id)
+              return
+            }
           }
         } else {
           update(

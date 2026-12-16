@@ -11,7 +11,8 @@
 //     --model vibe-agent/<id>#<variant> --child-model <provider>/<model>[#variant] \
 //     --scenario <file.mjs> --phase <name> --out <dir> [--port 4790] \
 //     [--work <dir>] [--prestart on|off] [--host-tools auto|off|a,b] \
-//     [--utility-model <provider>/<model>] [--reuse-plugin <copy>] [--deadline-ms n]
+//     [--utility-model <provider>/<model>] [--reuse-plugin <copy>] [--deadline-ms n] \
+//     [--config-extra <file.json>]
 //
 // The scenario module default-exports `async function (ctx)`. `ctx.phase` is the
 // `--phase` value. Every observation the scenario records lands in `<run>/observations.json`;
@@ -116,6 +117,7 @@ function parseArgs(argv) {
       case "--reuse-plugin": args.reusePlugin = next(); break
       case "--permission-rules": args.permissionRules = next(); break
       case "--agent-mode": args.agentMode = next(); break
+      case "--config-extra": args.configExtra = next(); break
       default: throw new Error(`unknown flag: ${flag}`)
     }
   }
@@ -373,6 +375,17 @@ async function main() {
     },
   }
   if (permissions.length > 0) config.permissions = permissions
+  // The host settings a scenario needs to reach a threshold in a short run (compaction's
+  // `buffer`/`keep`), merged over the rig's own model and plugin wiring. The file is the
+  // scenario's, so it can only add what the rig did not set.
+  if (args.configExtra !== undefined) {
+    const extra = JSON.parse(fs.readFileSync(args.configExtra, "utf8"))
+    for (const [key, value] of Object.entries(extra)) {
+      if (config[key] !== undefined) throw new Error(`--config-extra would replace the rig's own "${key}"`)
+      config[key] = value
+    }
+    whisper(`config extra: ${Object.keys(extra).join(", ")}`)
+  }
   writeJson(configFile, config)
 
   const operatorAuth = path.join(operatorHome, ".local", "share", "opencode", "auth.json")

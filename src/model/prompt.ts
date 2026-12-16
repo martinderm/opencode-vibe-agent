@@ -30,6 +30,8 @@ interface Rendered {
   readonly users: ReadonlyArray<string>
   /** The images each user message carries, parallel to `users` (empty when none). */
   readonly userImages: ReadonlyArray<ReadonlyArray<ImageBlock>>
+  /** The pictures each user message carries that could not be sent, parallel to `users`. */
+  readonly userDropped: ReadonlyArray<ReadonlyArray<ImageDrop>>
   /**
    * The lineage key of each user message, parallel to `users`. For a message with no
    * images the key *is* the rendered text, so every count and hash stored before
@@ -48,7 +50,19 @@ export type ImageBlock = {
   readonly type: "image"
   readonly data: string
   readonly mimeType: string
+  /** The attachment's filename, when the host named one. Never sent over ACP. */
+  readonly filename?: string
 } & Record<string, unknown>
+
+/** Why one attachment was not sent as an image, in the words the user reads. */
+export type ImageDropReason = "unsupported type" | "invalid payload" | "over the size limit"
+
+/** One attachment the request carried but this prompt could not send as an image. */
+export interface ImageDrop {
+  /** The attachment's filename, or its media type when the host named none. */
+  readonly name: string
+  readonly reason: ImageDropReason
+}
 
 function json(value: unknown): string {
   try {
@@ -148,33 +162,54 @@ export function decodedBytes(data: string): number {
 }
 
 /**
- * The image blocks one message's file parts carry, in order.
+ * The image blocks one message's file parts carry, in order, and the pictures that could
+ * not become one.
  *
- * The text render keeps a placeholder for every attachment (§3.2), so a message
- * whose only part is an image still counts as a delivered user message. This is
- * the payload that travels beside that text when the runtime accepts images. A
- * URL is not fetched here: it stays a placeholder rather than a silent download,
- * and so does anything Vibe would reject outright — the placeholder already says
- * what the attachment is, so nothing is silently lost from the conversation.
+ * The text render keeps a placeholder for every attachment (§3.2), so a message whose
+ * only part is an image still counts as a delivered user message. This is the payload
+ * that travels beside that text when the runtime accepts images. A URL is not fetched
+ * here: it stays a placeholder rather than a silent download, and so does anything Vibe
+ * would reject outright — the placeholder already says what the attachment is, so nothing
+ * is silently lost from the conversation. A picture the runtime accepts by type but whose
+ * payload it would refuse is named with the reason instead, so the warning can say which
+ * attachment was left out (§3.2, §3.11).
  */
-function imagesOf(content: unknown): ImageBlock[] {
-  if (!Array.isArray(content)) return []
+function scanImages(content: unknown): { images: ImageBlock[]; dropped: ImageDrop[] } {
   const images: ImageBlock[] = []
+  const dropped: ImageDrop[] = []
+  if (!Array.isArray(content)) return { images, dropped }
   for (const part of content as ReadonlyArray<Record<string, unknown>>) {
     if (part.type !== "file") continue
     const mediaType = typeof part.mediaType === "string" ? part.mediaType : undefined
-    if (mediaType === undefined || !ACP_IMAGE_TYPES.has(mediaType)) continue
-    const data = part.data
-    if (typeof data === "string") {
-      if (!canonicalBase64(data) || decodedBytes(data) > MAX_IMAGE_BYTES) continue
-      images.push({ type: "image", data, mimeType: mediaType })
+    if (mediaType === undefined || !mediaType.startsWith("image/")) continue
+    const name =
+      typeof part.filename === "string" && part.filename.length > 0 ? part.filename : mediaType
+    if (!ACP_IMAGE_TYPES.has(mediaType)) {
+      dropped.push({ name, reason: "unsupported type" })
       continue
     }
-    if (data instanceof Uint8Array && data.byteLength <= MAX_IMAGE_BYTES) {
-      images.push({ type: "image", data: Buffer.from(data).toString("base64"), mimeType: mediaType })
+    const data = part.data
+    if (typeof data === "string") {
+      if (!canonicalBase64(data)) {
+        dropped.push({ name, reason: "invalid payload" })
+        continue
+      }
+      if (decodedBytes(data) > MAX_IMAGE_BYTES) {
+        dropped.push({ name, reason: "over the size limit" })
+        continue
+      }
+      images.push({ type: "image", data, mimeType: mediaType, filename: name })
+      continue
+    }
+    if (data instanceof Uint8Array) {
+      if (data.byteLength > MAX_IMAGE_BYTES) {
+        dropped.push({ name, reason: "over the size limit" })
+        continue
+      }
+      images.push({ type: "image", data: Buffer.from(data).toString("base64"), mimeType: mediaType, filename: name })
     }
   }
-  return images
+  return { images, dropped }
 }
 
 /**
@@ -229,6 +264,7 @@ export function transcript(
   const blocks: SeedBlock[] = []
   const users: string[] = []
   const userImages: Array<ReadonlyArray<ImageBlock>> = []
+  const userDropped: Array<ReadonlyArray<ImageDrop>> = []
   const keys: string[] = []
   for (const message of prompt) {
     if (message.role === "system") {
@@ -253,9 +289,10 @@ export function transcript(
       if (lines.length === 0) continue
       const text = block("user", lines)
       blocks.push({ text })
-      const images = imagesOf(message.content)
+      const { images, dropped } = scanImages(message.content)
       users.push(text)
       userImages.push(images)
+      userDropped.push(dropped)
       keys.push(keyOf(text, images))
       continue
     }
@@ -287,6 +324,7 @@ export function transcript(
     },
     users,
     userImages,
+    userDropped,
     keys,
   }
 }
@@ -319,7 +357,7 @@ export function requestKey(
 ): { readonly text: string; readonly key: string; readonly images: ReadonlyArray<ImageBlock> } | undefined {
   const text = renderRequestUser(content)
   if (text === undefined) return undefined
-  const images = imagesOf(content)
+  const { images } = scanImages(content)
   return { text, key: keyOf(text, images), images }
 }
 
@@ -561,5 +599,10 @@ export function content(
   text: string,
   images: ReadonlyArray<ImageBlock> = [],
 ): Array<{ readonly type: "text"; readonly text: string } | ImageBlock> {
-  return [{ type: "text", text }, ...images]
+  return [
+    { type: "text", text },
+    // The filename is this side's own reading of the dropped picture, not a field ACP
+    // carries; only the block Vibe documents goes on the wire.
+    ...images.map((image) => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
+  ]
 }

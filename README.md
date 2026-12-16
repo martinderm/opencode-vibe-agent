@@ -154,7 +154,9 @@ reached through a private MCP server the plugin declares on every Vibe session, 
 tool — an MCP server's, a plugin's, `todowrite`, `skill` — inside its own loop; the call is executed by OpenCode, and
 `subagent`'s background result reaches the session as a wake. The list is fixed when the Vibe session opens, because
 Vibe asks a server for its tools once and never again: a tool that appears later arrives with the next session — a
-plugin reload, or a new OpenCode session. An explicit array narrows the list to the names you give, and naming one of
+plugin reload, or a new OpenCode session. A subagent session can receive a narrower set than the root session, because
+it is whatever that request passed; the `tools.bridged` line written when the session opens names what it got. An
+explicit array narrows the list to the names you give, and naming one of
 Vibe's own fails activation. A name the host does not pass is inert: the advertised set is whatever the host sends, so
 it cannot be enumerated at activation, and a typo narrows instead of failing. Two descriptors are skipped rather than
 costing the session: a name outside MCP's `^[A-Za-z0-9_-]{1,64}$`, and an `inputSchema` that is not an object schema,
@@ -427,7 +429,9 @@ at most 10 MiB decoded each and at most eight image blocks in one prompt. It ans
 error raised while it prepares the prompt — using the same code as an in-turn image failure — so afterwards nobody can
 tell a prompt that never ran from one that did. This provider therefore sends only what is inside those bounds, and an
 attachment outside them travels as its `[attachment: <media type>]` label instead: the same honest degradation as a
-runtime without image support, never a session left uncertain over a picture that never arrived.
+runtime without image support, never a session left uncertain over a picture that never arrived. One warning names the
+file and the reason the first time it is dropped — unsupported type, an invalid payload, the 10 MiB limit, or the
+per-prompt count — and a later turn that re-sends the same history says nothing again.
 
 A message's lineage key carries a fingerprint of each image it holds, so replacing an attachment with a different image
 of the same media type is recognised as a different message instead of being dropped as one already delivered. A
@@ -934,7 +938,7 @@ line is `[vibe-agent] <message>`, and it is in `opencode-vibe-agent.log` inside 
 files OpenCode rotates itself ([Troubleshooting: where the logs are](#troubleshooting-where-the-logs-are)) — OpenCode
 does not keep a plugin's stderr, so the file is the copy a report is read from. A repeat of the same line at the same
 level is dropped, so a discovery that fails on every refresh leaves one line per reason rather than one per attempt.
-`info` notices (`runtime.resolved`, `skill.registered`) are log lines only.
+`info` notices (`runtime.resolved`, `skill.registered`, `tools.bridged`) are log lines only.
 
 Every one of those lines is also a toast on the surface that is running ([The startup notice](#the-startup-notice)): the
 TUI shows what the server replayed or published — the settings file's ignored entries, an option it cannot honour, a

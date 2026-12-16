@@ -44,6 +44,16 @@ export function canonicalPath(path: string): string | undefined {
   }
 }
 
+/**
+ * A path that is run as a command: validated like `canonicalPath`, but returned
+ * exactly as named. A venv's `bin/python` is a symlink to its base interpreter,
+ * and resolving it bypasses `pyvenv.cfg` and the venv's site-packages (issue #58),
+ * so the interpreter is never the runtime's canonical choice.
+ */
+function commandPath(path: string): string | undefined {
+  return canonicalPath(path) === undefined ? undefined : path
+}
+
 function fromPath(env: NodeJS.ProcessEnv, platform: NodeJS.Platform): string | undefined {
   const pathValue = env.PATH ?? env.Path ?? env.path ?? ""
   const separator = platform === "win32" ? ";" : ":"
@@ -213,8 +223,9 @@ const HEALTH_TIMEOUT_MS = 5_000
 /**
  * The interpreter a launcher names, or the one beside it. A uv executable in
  * `~/.local/bin` is a trampoline whose embedded shebang names the venv's Python;
- * the copy inside the venv has it as a sibling. Only an absolute, canonical file
- * is used, exactly like the runtime itself (ARCHITECTURE §3.1).
+ * the copy inside the venv has it as a sibling. The path must be an absolute file,
+ * but is kept as named rather than resolved: a venv's interpreter is identified
+ * by its own path (issue #58).
  */
 function launcherText(binary: string): string {
   const size = statSync(binary).size
@@ -242,7 +253,7 @@ function pythonFor(binary: string, platform: NodeJS.Platform): string | undefine
     for (const match of text.matchAll(/#!(\S+)/g)) {
       const line = match[1]
       if (line === undefined) continue
-      const named = canonicalPath(line)
+      const named = commandPath(line)
       // `#!/usr/bin/env python` names the dispatcher, not the interpreter.
       if (named !== undefined && basename(named) !== "env" && basename(named) !== "env.exe") return named
     }
@@ -251,8 +262,8 @@ function pythonFor(binary: string, platform: NodeJS.Platform): string | undefine
   }
   const directory = dirname(binary)
   for (const name of platform === "win32" ? ["python.exe"] : ["python3", "python"]) {
-    const candidate = canonicalPath(join(directory, name))
-    if (candidate !== undefined) return candidate
+    const candidate = join(directory, name)
+    if (commandPath(candidate) !== undefined) return candidate
   }
   return undefined
 }

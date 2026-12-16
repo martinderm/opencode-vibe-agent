@@ -29,6 +29,7 @@ import { toolSpecs } from "../../src/model/language-model.ts"
 import { make as converter, type TurnEvent } from "../../src/model/convert.ts"
 import type { SessionKind } from "../../src/config.ts"
 import type { SpawnSeam } from "../../src/runtime/process.ts"
+import type { NoticeLevel } from "../../src/notices.ts"
 
 export const AGENT = join(import.meta.dir, "..", "fake", "agent.ts")
 
@@ -232,13 +233,13 @@ export interface HarnessOptions {
 
 /** One refusal a session reported: the level, the sentence, and any line override. */
 export interface Notified {
-  readonly level: "warning" | "error"
+  readonly level: NoticeLevel
   readonly message: string
   readonly options?: { readonly line?: string }
 }
 
 /** The `notify` a session is handed: the plugin wires the notifier here (§3.11). */
-export type NotifySink = (level: "warning" | "error", message: string, options?: { readonly line?: string }) => void
+export type NotifySink = (level: NoticeLevel, message: string, options?: { readonly line?: string }) => void
 
 export interface Harness {
   readonly dir: string

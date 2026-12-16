@@ -34,6 +34,7 @@ import {
 } from "../config.ts"
 import { sanitize } from "../redact.ts"
 import type { NoticeOptions } from "../notify.ts"
+import type { NoticeLevel } from "../notices.ts"
 import { cleanTitle } from "../title.ts"
 import { extendSummary, type CompactMessage } from "./compaction.ts"
 import { settles, stopAll, type SpawnSeam, type Teardown } from "../runtime/process.ts"
@@ -79,6 +80,7 @@ import {
   requestKey,
   seedEndsWith,
   storedUser,
+  textOf,
   transcript,
   type BranchHistoryMessage,
   type ImageBlock,
@@ -253,7 +255,7 @@ export interface SessionOptions {
    * the stream error it becomes, and that marker is `Notifier`'s to compose, not a refusal's
    * to repeat.
    */
-  readonly notify?: (level: "warning" | "error", message: string, options?: NoticeOptions) => void
+  readonly notify?: (level: NoticeLevel, message: string, options?: NoticeOptions) => void
   /**
    * The `allowPayg` setting from `vibe-agent.json` (§5, §3.12). `false` refuses a turn before it
    * is sent while the last reading of the account says the allowance is spent; absent follows
@@ -460,7 +462,7 @@ interface SessionRow {
    */
   cost?: { readonly usd: number; readonly reading: number }
   /** The request in flight, until a replay proves its delivery and the row settles. */
-  inflight?: Seen & { wakes?: string[]; messages?: number }
+  inflight?: Seen & { wakes?: string[]; messages?: number; sentHash?: string }
 }
 
 /** One ACP call announced in the stream; the permission request carries only its id. */
@@ -505,7 +507,11 @@ interface Live {
   /** The journal coverage this accepted prompt leaves behind, when it is known. */
   covers?: number[]
   /** The marker this turn wrote, kept so an unsettled turn blocks the next one here too. */
-  marker?: { readonly inflight: Seen & { readonly wakes?: readonly string[] }; readonly prior?: Seen; readonly messages?: number }
+  marker?: {
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
+    readonly prior?: Seen
+    readonly messages?: number
+  }
   /**
    * Where the entry stood before this turn's prompt left: the counts and the notification
    * ids the row had already committed. A request Vibe never admitted is put back here,
@@ -659,7 +665,7 @@ interface Entry {
    * the row predates that count.
    */
   unverified?: {
-    readonly inflight: Seen & { readonly wakes?: readonly string[] }
+    readonly inflight: Seen & { readonly wakes?: readonly string[]; readonly sentHash?: string }
     readonly prior?: Seen
     readonly messages?: number
     /** Every wake id the row claims, committed plus in-flight. */
@@ -719,12 +725,22 @@ interface Entry {
    * compacting a Vibe session whose history is already compacted.
    */
   compacted?: { readonly summary: string; readonly keys: ReadonlyArray<string>; readonly covered: number }
+  /**
+   * The dropped pictures this session has already named, keyed by file and reason. A later
+   * turn that re-sends the same history finds them here and says nothing again (§3.2).
+   */
+  warnedImages?: Set<string>
   live?: Live
 }
 
-/** One request message's identity, for telling the checkpoint Vibe compacted from a later one. */
+/**
+ * One request message's identity, for telling the checkpoint Vibe compacted from a later one.
+ * Only the role and the lines the message renders to are hashed: `content` also carries
+ * metadata a host may rewrite between requests (provider options, part ids), and a key that
+ * moved with it would read the same message as a new one and compact the session twice.
+ */
 function messageKey(message: CompactMessage): string {
-  return createHash("sha1").update(JSON.stringify([message.role, message.content])).digest("hex")
+  return createHash("sha1").update(JSON.stringify([message.role, textOf(message.content)])).digest("hex")
 }
 
 /** Whether a request still opens with the messages a summary covered. */
@@ -797,7 +813,12 @@ interface Park {
   readonly resources: ReadonlyArray<string>
   readonly input: unknown
   readonly transport: BridgeTransport
-  state: "injected" | "resolved" | "failed"
+  /**
+   * `waiting` is a park whose host call has not been emitted yet because a native
+   * call this step announced is still running. It becomes `injected` when that
+   * call settles, so the step that ends at the park carries every result it owes.
+   */
+  state: "waiting" | "injected" | "resolved" | "failed"
   failure?: string
 }
 
@@ -890,6 +911,14 @@ const CANNOT_RESUME =
   "plugin was not able to record that the request was accepted, so whether it ran is unknown. Nothing " +
   "was sent again: start a new OpenCode session and send the message there rather than replaying a " +
   "prompt that may already have taken effect."
+
+/**
+ * The hash an in-flight marker records of what it dispatched (§3.1). The text itself never
+ * enters the row: a marker is proof that a request left, not a copy of it.
+ */
+function textHash(text: string): string {
+  return createHash("sha256").update(text).digest("hex")
+}
 
 function hash(keys: ReadonlyArray<string>): string {
   return createHash("sha256").update(JSON.stringify(keys)).digest("hex")
@@ -1754,17 +1783,17 @@ export class Sessions {
           aborted.then(() => ({ settled: false as const })),
         ])
         if (!first.settled) {
-          // The host is gone: use a summary that already arrived, otherwise let the cancel
-          // settle the prompt. A child that ignores it is retired, so the session queue
-          // cannot stay held by a compaction nobody reads; that bound is containment, not a
-          // deadline on `/compact`.
-          const captured = this.compactedSummary(entry, capture, messages)
-          if (captured !== undefined) return captured
+          // The host is gone: the cancelled prompt must settle before this queue body ends.
+          // Returning a summary that already arrived would release the queue while the
+          // `/compact` still runs, so a turn queued behind it can meet the orphan-refusal
+          // backoff and its trailing updates are read by no capture. A child that ignores
+          // the cancel is retired at the containment bound; that bound is containment, not a
+          // deadline on `/compact`, and the summary that already arrived is still used.
           if (!(await settles(prompt, this.options.cancelSettleMs ?? CANCEL_SETTLE_MS))) {
             await this.retire(entry, "immediate")
           }
-          const late = this.compactedSummary(entry, capture, messages)
-          if (late !== undefined) return late
+          const captured = this.compactedSummary(entry, capture, messages)
+          if (captured !== undefined) return captured
           return { reason: "interrupted" }
         }
       } catch (error) {
@@ -1976,7 +2005,10 @@ export class Sessions {
     }
     if (!extendsDelivered(entry.seen, keys)) {
       entry.checkpoint = undefined
-      this.note("compaction.unplaced", { sessionID, delivered: entry.seen.count })
+      // The host's request does not carry the lineage this session has delivered, so the
+      // checkpoint describes a history Vibe does not hold and nothing is remembered. It is
+      // the same event a plan reports, so it carries the same field.
+      this.note("compaction.unplaced", { sessionID, delivered: entry.seen.count, reason: "not-extended" })
       return
     }
     entry.checkpoint = { seen: entry.seen, users: messages.slice(entry.seen.count) }
@@ -2426,6 +2458,11 @@ export class Sessions {
     // request decides — which user messages it carries, in which order, with which lineage
     // keys — is read here, before anything is spawned.
     const visible = transcript(input.prompt)
+    // A picture the prompt cannot carry is named once, with the reason, while the
+    // transcript keeps its exact label: that label is part of the lineage hash, so it
+    // cannot hold a reason drawn from the payload (§3.4). The session remembers what it
+    // named, so a later turn that re-sends the same history says nothing again.
+    for (const drop of visible.userDropped.flat()) this.droppedImage(entry, drop.name, drop.reason)
     const sources = (trust: WorkspaceTrust | undefined) =>
       instructionSources(this.options.launcher.env, cwd, trust)
     await this.restore(entry)
@@ -2534,9 +2571,11 @@ export class Sessions {
     // A host compaction this process witnessed is the one request that may open with a
     // checkpoint and still continue the session it has (§3.4): the delivered lineage is
     // provably behind it, so what follows it — plus whatever it swallowed — is all Vibe has
-    // not been given. A checkpoint this plugin cannot place, or a request that carries
-    // nothing to deliver, is the lineage restart it always was: a fresh session seeded with
-    // the checkpoint's own text is the only context that cannot be wrong.
+    // not been given. A request that carries none of those still has one message to deliver:
+    // the checkpoint itself, which is what the host now shows in place of the history Vibe
+    // already holds. A checkpoint this plugin cannot place is the lineage restart it always
+    // was: a fresh session seeded with the checkpoint's own text is the only context that
+    // cannot be wrong, and the line says why the checkpoint could not be placed.
     const opening = visible.users[0]
     const checkpoint = opening !== undefined && isCheckpoint(opening)
     const witnessed =
@@ -2544,8 +2583,24 @@ export class Sessions {
         ? entry.checkpoint
         : undefined
     const follows = checkpoint ? visible.users.length - 1 : 0
-    const continues =
-      !unverified && !reverted && !fresh && witnessed !== undefined && witnessed.users.length + follows > 0
+    const continues = !unverified && !reverted && !fresh && witnessed !== undefined
+    // Why this checkpoint could not be placed, when it was not. Reported only if the turn
+    // then has to restart: a checkpoint this plugin already delivered is no longer the one
+    // `entry.checkpoint` names — it leaves with the turn that carried it — so every later
+    // turn of the same conversation opens with it and would otherwise report a problem that
+    // does not exist (§3.4).
+    const unplaced =
+      !continues && checkpoint
+        ? unverified
+          ? "unverified"
+          : reverted
+            ? "reverted"
+            : fresh
+              ? "foreign"
+              : entry.checkpoint === undefined
+                ? "not-witnessed"
+                : "lineage-moved"
+        : undefined
     if (checkpoint) {
       this.note("compaction.planned", {
         sessionID,
@@ -2582,6 +2637,11 @@ export class Sessions {
           catchUp === undefined &&
           ((fresh && !held) || !extendsDelivered(entry.seen, visible.keys))))
     const seedSession = !unverified && (entry.vibeSessionId === undefined || restart)
+    // The line the restart is owed: only a turn that reseeds loses the session, so only that
+    // turn reports a checkpoint it could not place.
+    if (unplaced !== undefined && restart) {
+      this.note("compaction.unplaced", { sessionID, delivered: entry.seen?.count ?? 0, reason: unplaced })
+    }
     // Only the turns the prompt actually carries may be recorded as delivered: a seed
     // renders what the request holds, a catch-up renders the segment it measured.
     const promptIds = new Set<string>()
@@ -2648,7 +2708,7 @@ export class Sessions {
       if (reverted && !unverified) this.revertPending.delete(sessionID)
     } finally {
       if (entry.live === live) entry.live = undefined
-      // A turn that ends with a park still injected never answers it: the park
+      // A turn that ends with a park still live never answers it: the park
       // is failed closed rather than left for a caller that is gone.
       this.abandonParks(sessionID, "turn ended")
       resolveDone()
@@ -2731,10 +2791,22 @@ export class Sessions {
       // absent when the row predates that count. The marker's `wakes` are the
       // notification ids the request carried, so a proven recovery commits them.
       const marker = record.inflight as { readonly messages?: unknown; readonly wakes?: unknown }
+      // A row written before the marker recorded a hash carries the prompt itself. It is
+      // hashed here and dropped, so no message text stays in memory, and every later write
+      // through `rowOf` leaves the row without it (§3.1). A row that carries both keeps the
+      // hash: the newer field is the one the newer version wrote.
+      const { sent: dispatched, sentHash: stored, ...kept } = record.inflight as Seen & {
+        readonly sent?: unknown
+        readonly sentHash?: unknown
+      }
+      const carried = typeof stored === "string" ? stored : typeof dispatched === "string" ? textHash(dispatched) : undefined
       const wakes = [...(isStringArray(record.wakes) ? record.wakes : []), ...(isStringArray(marker.wakes) ? marker.wakes : [])]
       entry.vibeSessionId = record.vibeSessionId
       entry.unverified = {
-        inflight: record.inflight,
+        // What the request dispatched is the only thing that proves it arrived when the
+        // marker's own count cannot describe it — a checkpoint replaces the visible prefix
+        // it opens with, so the messages it carried are not a slice of the new request.
+        inflight: carried === undefined ? kept : { ...kept, sentHash: carried },
         ...(isSeen(record.seen) ? { prior: record.seen } : undefined),
         ...(isCount(marker.messages) ? { messages: marker.messages } : undefined),
         ...(wakes.length > 0 ? { wakes } : undefined),
@@ -2970,7 +3042,22 @@ export class Sessions {
     // A row with a delivered count was a follow-up: its payload is the messages the
     // marker added. A row without one describes a seed, whose text is the transcript.
     const payload = prior === undefined ? undefined : users.slice(prior.count, inflight.count)
-    const expected = payload === undefined ? seeded : followUp(payload)
+    // What the marker actually dispatched, when it recorded that. A checkpoint continues the
+    // session without adding anything the new request shows — it replaces the visible prefix
+    // it opens with — so the messages between the two counts are empty. A catch-up prefixes
+    // the payload with text no message holds. In both the payload alone cannot describe the
+    // prompt, which is why the marker keeps a hash of what it sent and the replay is compared
+    // against that hash — never text — whenever it has one.
+    //
+    // A seed's text is the transcript it opens with, so the replay proves it by ending with
+    // the seed's own tail. A row written before the hash existed has no proof but the payload,
+    // and a non-empty one is compared as it always was.
+    const proves = (last: string): boolean =>
+      payload === undefined
+        ? seeded !== undefined && seedEndsWith(last, seeded)
+        : inflight.sentHash !== undefined
+          ? textHash(last) === inflight.sentHash
+          : payload.length > 0 && last === followUp(payload)
     // What that payload added to the history, recomputed from the same prompt: a command
     // turn adds nothing (`start`, `commandPrompt`), every other one adds exactly one user
     // message.
@@ -2983,10 +3070,7 @@ export class Sessions {
     const proven =
       unverified.messages !== undefined &&
       (entry.replayed?.length ?? 0) === unverified.messages + adds &&
-      (command !== undefined ||
-        (last !== undefined &&
-          expected !== undefined &&
-          (prior === undefined ? seedEndsWith(last, expected) : last === expected)))
+      (command !== undefined || (last !== undefined && proves(last)))
     if (!proven) {
       throw new Refused(
         "vibe-agent: the saved Vibe session was reopened, but its replay does not contain the message the " +
@@ -3033,16 +3117,19 @@ export class Sessions {
    * lets the session continue (`confirm`). A settled turn overwrites it with the
    * delivered count in `persist`, and Vibe's first notification already did.
    */
-  private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[]): Promise<void> {
+  private async mark(entry: Entry, delivering: Seen, wakes?: readonly string[], sentHash?: string): Promise<void> {
     if (entry.vibeSessionId === undefined) return
     const key = STORAGE_SESSION + entry.sessionID
     // The count this request started from: recovery needs it to tell this request
     // apart from an earlier one that carried the same text. The notification ids
     // the request carries travel inside the marker, so a proven recovery commits
-    // exactly them (§3.9).
-    const inflight: Seen & { wakes?: string[]; messages?: number } = { ...delivering }
+    // exactly them (§3.9). `sentHash` stands for the prompt, recorded only when the
+    // request adds a journal entry: it is what proves the arrival when the two counts
+    // cannot, and it is a hash because a row holds no message text.
+    const inflight: Seen & { wakes?: string[]; messages?: number; sentHash?: string } = { ...delivering }
     if (wakes !== undefined && wakes.length > 0) inflight.wakes = [...wakes]
     if (entry.messages !== undefined) inflight.messages = entry.messages
+    if (sentHash !== undefined) inflight.sentHash = sentHash
     const row = this.rowOf(entry, entry.vibeSessionId, entry.seen, entry.messages)
     row.inflight = inflight
     try {
@@ -3259,6 +3346,11 @@ export class Sessions {
         ...plan.behind.map((message) => message.text),
         ...(plan.catchUp === undefined ? undelivered : plan.all.slice(plan.catchUp.users)),
       ]
+      // A witnessed checkpoint that swallowed nothing and has no ask after it still has
+      // one message to deliver: the checkpoint itself, which is what the host now shows in
+      // place of the history Vibe already holds (§3.4). Without it the request adds no user
+      // message and could only be refused.
+      if (plan.checkpoint && carried.length === 0) carried.push(plan.all[0]!)
       const text = promptText(plan, carried)
       // The images of exactly the messages this prompt delivers, and only when the
       // runtime advertised that it takes them (ARCHITECTURE §3.2). It is the same
@@ -3272,13 +3364,17 @@ export class Sessions {
       // reads no attachments. A seed keeps them — its text is never a command prompt.
       const command = plan.seedSession ? undefined : commandPrompt(carried)
       const from = plan.checkpoint ? 1 : plan.catchUp === undefined ? delivered : plan.catchUp.users
-      const images =
+      // Every image this prompt would carry, before the runtime's own per-prompt ceiling.
+      // What the ceiling leaves out is named instead of silently dropped, because the
+      // message it belonged to is delivered either way.
+      const eligible =
         !client.capabilities.image || command !== undefined
           ? []
-          : [...plan.behind.flatMap((message) => message.images), ...plan.images.slice(from).flat()].slice(
-              0,
-              MAX_IMAGES_PER_PROMPT,
-            )
+          : [...plan.behind.flatMap((message) => message.images), ...plan.images.slice(from).flat()]
+      const images = eligible.slice(0, MAX_IMAGES_PER_PROMPT)
+      for (const extra of eligible.slice(MAX_IMAGES_PER_PROMPT)) {
+        this.droppedImage(entry, extra.filename ?? extra.mimeType, `over the ${MAX_IMAGES_PER_PROMPT}-image limit for one prompt`)
+      }
       if (text.length === 0) {
         throw new Refused(
           "vibe-agent: this request adds no user message to the conversation, so nothing was sent to Vibe. If the " +
@@ -3313,12 +3409,16 @@ export class Sessions {
               : [...entry.covers, added]
       // The in-flight marker exactly as `mark` writes it into the row, so the in-memory
       // reading and the durable one agree. `pending` is not part of it: that set lives in
-      // `pendingWakes`, and `mark` writes the row's copy from there.
+      // `pendingWakes`, and `mark` writes the row's copy from there. What stands for the
+      // prompt is its hash (§3.1), and only when the prompt adds a journal entry a replay
+      // could end with.
+      const sentHash = adds === 0 ? undefined : textHash(text)
       live.marker = {
         inflight: {
           ...delivering,
           ...(live.wakes === undefined || live.wakes.length === 0 ? undefined : { wakes: [...live.wakes] }),
           ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
+          ...(sentHash === undefined ? undefined : { sentHash }),
         },
         ...(entry.seen === undefined ? undefined : { prior: entry.seen }),
         ...(entry.messages === undefined ? undefined : { messages: entry.messages }),
@@ -3327,7 +3427,7 @@ export class Sessions {
       // only this one carries the ids the row had already committed, which a request Vibe
       // never admitted has to give back (§3.1).
       live.prior = { seen: entry.seen, messages: entry.messages, covers: entry.covers, wakes: entry.wakes }
-      await this.mark(entry, delivering, live.wakes)
+      await this.mark(entry, delivering, live.wakes, sentHash)
       try {
         // The mark is the last wait before the prompt, and a cancel can land inside
         // it: nothing is sent then, so the marker must not claim a request was
@@ -4004,6 +4104,7 @@ export class Sessions {
       entry.messages = 0
       entry.options = created.configOptions ?? []
       this.note("session.created", { sessionID: entry.sessionID })
+      this.logBridged(entry)
       return created
     }
     const sessionId = entry.vibeSessionId
@@ -4028,6 +4129,7 @@ export class Sessions {
       // learn it.
       if (entry.messages === undefined) entry.messages = entry.replayed?.length
       this.note("session.loaded", { sessionID: entry.sessionID })
+      this.logBridged(entry)
       return { ...loaded, sessionId }
     } catch (error) {
       if (live?.fenced.value === true) throw cancelled()
@@ -4555,6 +4657,9 @@ export class Sessions {
     const failure = status === "failed"
     if (!call.bridged) {
       live.emit({ type: "tool-result", id, tool: call.tool, text: resultText(update, failure), isError: failure })
+      // A park waiting on this call may now end the step: its result is in the same
+      // stream as the call it answers, and nothing of this step is left unsettled.
+      this.release(live)
     }
   }
 
@@ -4628,6 +4733,35 @@ export class Sessions {
     const tools = this.advertised(sessionID)
     this.note("tools.advertised", { sessionID, tools: tools.map((tool) => tool.name) })
     transport.tools(tools)
+  }
+
+  /**
+   * One log line per Vibe session opened, naming the host tools the bridge advertises to
+   * it (§4.6). The set differs per session — a subagent may receive a narrower one than
+   * the root — so this is the reading a report needs; it is an `info` notice and never a
+   * toast (§3.11).
+   */
+  private logBridged(entry: Entry): void {
+    if (this.bridge === undefined) return
+    const names = this.advertised(entry.sessionID).map((tool) => tool.name)
+    this.options.notify?.(
+      "info",
+      `tools.bridged ${entry.sessionID} ${names.length === 0 ? "(none)" : names.join(", ")}`,
+    )
+  }
+
+  /**
+   * One warning per picture the prompt could not send, naming the file and the reason
+   * (§3.2, §3.11). The session remembers the name and reason, so a later turn that
+   * re-sends the same history says nothing again; the transcript label itself stays exactly
+   * as it is, because the lineage hash covers it (§3.4).
+   */
+  private droppedImage(entry: Entry, name: string, reason: string): void {
+    entry.warnedImages ??= new Set()
+    const key = `${name}\u0000${reason}`
+    if (entry.warnedImages.has(key)) return
+    entry.warnedImages.add(key)
+    this.options.notify?.("warning", `The image ${JSON.stringify(name)} was not sent to Vibe: ${reason}.`)
   }
 
   /**
@@ -4945,7 +5079,7 @@ export class Sessions {
     // its park would linger. Fail closed. Once the first park resolves, a later
     // call in the same turn is parked and served normally.
     const parkedNow = [...this.parks.values()].find(
-      (park) => park.sessionID === sessionID && park.state === "injected",
+      (park) => park.sessionID === sessionID && (park.state === "injected" || park.state === "waiting"),
     )
     if (parkedNow !== undefined) {
       transport.reply(call.rpcId, {
@@ -4975,18 +5109,58 @@ export class Sessions {
       resources: [resource ?? host?.fallback ?? call.tool],
       input: call.input,
       transport,
-      state: "injected",
+      state: this.openNative(live) ? "waiting" : "injected",
     }
     this.parks.set(park.key, park)
-    live.emit({ type: "host-call", id: park.toolCallId, tool: call.tool, input: call.input })
+    if (park.state === "injected") this.inject(park, live, entry)
+    else this.note("park.waiting", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
+  }
+
+  /**
+   * Whether a native call this turn announced has no terminal update yet. A park
+   * waits for every one of them before ending the step: a provider-executed call
+   * whose result never reached the stream that announced it is a shape OpenCode
+   * refuses, and the result would arrive in a later step for a call that step never
+   * saw. A bridged call is not waited on: it is the park itself.
+   */
+  private openNative(live: Live): boolean {
+    for (const call of live.calls.values()) {
+      if (!call.settled && !call.bridged) return true
+    }
+    return false
+  }
+
+  /**
+   * Ends this request's stream at the park, once nothing native is still open: the
+   * host call it injects is what the host executes before the next request, and the
+   * `tool-calls` finish is what makes it do so (§4.6).
+   */
+  private inject(park: Park, live: Live, entry: Entry | undefined): void {
+    park.state = "injected"
+    live.emit({ type: "host-call", id: park.toolCallId, tool: park.tool, input: park.input })
     // This request's stream ends here, so what the turn has already used travels with
     // it: the continuation re-derives the turn from where the park left off, and its
     // own report is then only the remainder (§3.6).
-    const usage = lastCallUsage(live.usage, live.before, live.context, entry.baseline)
+    const usage = lastCallUsage(live.usage, live.before, live.context, entry?.baseline)
     if (usage !== undefined) live.emit({ type: "usage", usage })
-    entry.baseline = carryCounters(live.usage, entry.baseline)
+    if (entry !== undefined) entry.baseline = carryCounters(live.usage, entry.baseline)
     live.emit({ type: "finish", reason: "tool-calls", raw: "tool-calls" })
-    this.note("park.injected", { sessionID, toolCallId: park.toolCallId, tool: call.tool, rpcId: call.rpcId })
+    this.note("park.injected", { sessionID: park.sessionID, toolCallId: park.toolCallId, tool: park.tool, rpcId: park.rpcId })
+  }
+
+  /**
+   * A native call reached its terminal update: when that was the last one the park
+   * was waiting for, the step ends here, with every call it announced settled. A
+   * fenced or closing turn emits nothing; its parks are abandoned by `stopping`.
+   */
+  private release(live: Live): void {
+    if (live.fenced.value || live.finished.value || live.closing.value) return
+    if (this.openNative(live)) return
+    const park = [...this.parks.values()].find(
+      (candidate) => candidate.sessionID === live.sessionID && candidate.state === "waiting",
+    )
+    if (park === undefined) return
+    this.inject(park, live, this.entries.get(live.sessionID))
   }
 
   /** Vibe abandoned the call (`notifications/cancelled`). */
@@ -5010,7 +5184,7 @@ export class Sessions {
    * No timer bounds this; Vibe's own 60 s MCP call bound is the only clock.
    */
   private onAbandon(park: Park, reason: string, text?: string): void {
-    if (park.state !== "injected") return
+    if (park.state !== "injected" && park.state !== "waiting") return
     park.state = "failed"
     park.failure = reason
     // The park leaves the registry when it leaves the injected state, resolved
@@ -5164,7 +5338,11 @@ export class Sessions {
         const result = toolResultOf(input.prompt, park.toolCallId)
         if (park.state !== "injected" || result === undefined) {
           this.note("park.late_result", { sessionID: park.sessionID, toolCallId: park.toolCallId, state: park.state })
-          this.parks.delete(park.key)
+          // A waiting park the host answered anyway is a shape this build never emits a
+          // call for; failing it closed answers Vibe instead of leaving its MCP call to
+          // the 60 s bound with no diagnostic.
+          if (park.state === "waiting") this.onAbandon(park, "a result arrived before the park was injected")
+          else this.parks.delete(park.key)
           continue
         }
         park.state = "resolved"
@@ -5395,7 +5573,7 @@ export class Sessions {
     // A parked bridged call is answered by the continuation of the same request, which
     // carries the steer too (§4.6): cancelling here would discard the native result.
     const parked = [...this.parks.values()].some(
-      (park) => park.sessionID === live.sessionID && park.state === "injected",
+      (park) => park.sessionID === live.sessionID && (park.state === "injected" || park.state === "waiting"),
     )
     if (parked) return
     if (live.accepted !== true) {
@@ -5665,7 +5843,7 @@ function after(ms: number): Promise<void> {
 /** A `session/load` failure, named as what the user has to do about it (§3.1). */
 function loadFailure(sessionId: string, error: unknown): Refused {
   const text = sanitize(error, 400)
-  if (/busy|lease|in use|locked/i.test(text)) {
+  if (/busy|lease|in use|locked|already open/i.test(text)) {
     return new Refused(
       `vibe-agent: the Vibe session ${sessionId} is owned by another live process (${text}). Close the other ` +
         "Vibe client using this account and session, then retry; a session has one owner at a time.",

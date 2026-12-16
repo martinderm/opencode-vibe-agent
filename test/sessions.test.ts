@@ -11,7 +11,7 @@ import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { join, sep } from "node:path"
 import { AGENT_HEADER, KIND_HEADER, ROUTE_HEADER, SESSION_HEADER, STORAGE_SESSION } from "../src/config.ts"
-import { NOTICE, followUp, transcript } from "../src/model/prompt.ts"
+import { MAX_IMAGE_BYTES, NOTICE, followUp, transcript } from "../src/model/prompt.ts"
 import { finishReason, type FinishReason } from "../src/model/convert.ts"
 import { readPrices } from "../src/model/pricing.ts"
 import type { HistoryMessage } from "../src/acp/sessions.ts"
@@ -70,6 +70,32 @@ function planTag(list: readonly LanguageModelV3StreamPart[]) {
 function seenOf(prompt: LanguageModelV3Prompt, count: number) {
   const users = transcript(prompt).users
   return { count, hash: createHash("sha256").update(JSON.stringify(users.slice(0, count))).digest("hex") }
+}
+
+/** The hash an in-flight marker records of what it dispatched: the text itself is never stored. */
+function promptHash(prompt: string): string {
+  return createHash("sha256").update(prompt).digest("hex")
+}
+
+/**
+ * One stored row whose marker the next process has to settle (§3.1). `messages` is how
+ * many user messages Vibe had accepted when the marker was written; `marker` is what the
+ * row records for the text the request dispatched.
+ */
+function storedRow(
+  storage: MemoryStorage,
+  prior: number,
+  inflight: number,
+  messages: number,
+  marker: Record<string, unknown> = {},
+): void {
+  const users = conversation("one", "two")
+  storage.values.set(STORAGE_SESSION + "session-1", {
+    vibeSessionId: FIRST,
+    ...(prior === 0 ? {} : { seen: seenOf(users, prior) }),
+    messages,
+    inflight: { ...seenOf(users, inflight), messages, ...marker },
+  })
 }
 
 /**
@@ -167,12 +193,7 @@ describe("delivery accounting", () => {
   test("a recovery that cannot be recorded does not run the request", async () => {
     const storage = new MemoryStorage()
     // A marker the reopened session can prove: the seed, then the follow-up it describes.
-    storage.values.set(STORAGE_SESSION + "session-1", {
-      vibeSessionId: FIRST,
-      seen: seenOf(conversation("one", "two"), 1),
-      messages: 1,
-      inflight: { ...seenOf(conversation("one", "two"), 2), messages: 1 },
-    })
+    storedRow(storage, 1, 2, 1)
     const replayed = replayedPair()
     const h = harness({ load: { replay: replayed }, turns: [[{ text: "third" }]] }, { storage })
 
@@ -895,6 +916,21 @@ describe("A6 persistence", () => {
     await h.dispose()
   })
 
+  test("Vibe's `Session is already open` is another owner, not a lost log", async () => {
+    const storage = new MemoryStorage()
+    seeded(storage, userPrompt("one"))
+    // The exact message a second process names the session with: the journal is intact, the
+    // session is simply still held.
+    const h = harness({ load: { error: "Session is already open" }, turns: [] }, { storage })
+    const result = await h.settle({ prompt: userPrompt("one") })
+    const message = String((result.error as Error).message)
+    expect(message).toContain("owned by another live process")
+    expect(message).toContain("Session is already open")
+    expect(message).not.toContain("log may have been removed")
+    expect(h.prompts()).toHaveLength(0)
+    await h.dispose()
+  })
+
   test("a missing saved session is reported instead of silently replaced", async () => {
     const storage = new MemoryStorage()
     seeded(storage, userPrompt("one"), 1, "gone")
@@ -1119,6 +1155,30 @@ describe("crash-safe admission", () => {
     expect(String((third.error as Error).message)).toContain("does not contain the message")
     expect(revived.prompts()).toEqual([])
     await revived.dispose()
+  })
+
+  // The marker is what a host that died mid-request leaves for the next process, so it may say
+  // that a request left and prove which one: never what it said (§3.1).
+  test("the in-flight marker records a hash of the prompt, not the prompt", async () => {
+    const storage = new MemoryStorage()
+    // Silent, so nothing the fake sends can settle the marker before the gate opens, and the
+    // gate is the turn's first step: the row is read while the prompt is out and unanswered.
+    const h = harness({ turns: [[{ gate: "hold" }, { text: "a" }]], silent: true }, { storage })
+    await h.ready()
+    const turn = h.settle({ prompt: userPrompt("SENTINEL-PROMPT-TEXT") })
+    const row = () =>
+      storage.values.get(STORAGE_SESSION + "session-1") as
+        | { inflight?: { sentHash?: unknown; sent?: unknown } }
+        | undefined
+    // The fake holds the turn once the marker has been written and before it answers, which is
+    // the window a host dying on the request leaves the row in.
+    const marker = await waitFor(() => row()?.inflight)
+    expect(typeof marker?.sentHash).toBe("string")
+    expect(marker).not.toHaveProperty("sent")
+    expect(JSON.stringify(row())).not.toContain("SENTINEL-PROMPT-TEXT")
+    h.open("hold")
+    expect((await turn).error).toBeUndefined()
+    await h.dispose()
   })
 })
 
@@ -3550,13 +3610,33 @@ describe("reconciling a stranded marker", () => {
    * `messages` is how many user messages Vibe had accepted when the marker was written.
    */
   function stranded(storage: MemoryStorage, prior: number, inflight: number, messages: number): void {
-    const users = conversation("one", "two")
-    storage.values.set(STORAGE_SESSION + "session-1", {
-      vibeSessionId: FIRST,
-      ...(prior === 0 ? {} : { seen: seenOf(users, prior) }),
-      messages,
-      inflight: { ...seenOf(users, inflight), messages },
-    })
+    storedRow(storage, prior, inflight, messages)
+  }
+
+  /** What a checkpoint turn dispatched, as the replay carries it. */
+  const CHECKPOINT_SENT = transcript(conversation("checkpoint")).users[0]!
+
+  /**
+   * The row a checkpoint turn leaves and the reopen that must settle it: the seed, then
+   * the checkpoint as the follow-up Vibe journalled. `marker` is what the row records for
+   * the dispatched text — its hash now, the text itself on a row written by 0.4.5.
+   */
+  function checkpointRecovery(marker: Record<string, unknown>) {
+    const storage = new MemoryStorage()
+    storedRow(storage, 1, 1, 1, marker)
+    const h = harness(
+      {
+        load: {
+          replay: [
+            { accept: transcript(conversation("one")).seed, messageId: "u1" },
+            { accept: CHECKPOINT_SENT, messageId: "u2" },
+          ],
+        },
+        turns: [[{ text: "b" }]],
+      },
+      { storage },
+    )
+    return { storage, h }
   }
 
   test("a replay that ends with the marker's payload admits the turn and sends only what follows", async () => {
@@ -3578,6 +3658,81 @@ describe("reconciling a stranded marker", () => {
       seen: { count: 3, hash: expect.any(String) },
       messages: 3,
     })
+    await h.dispose()
+  })
+
+  test("a checkpoint is proven by the hash it dispatched, or by the text a 0.4.5 row still carries", async () => {
+    // What a checkpoint turn leaves: it delivers the checkpoint in place of the prefix the
+    // host no longer shows, so the count it advances from and the count it advances to are
+    // the same and the payload is empty. Only what the prompt carried can prove the arrival,
+    // and the row records its hash (§3.1) — or, on a row 0.4.5 wrote, the text itself.
+    const cases: ReadonlyArray<{ readonly marker: Record<string, unknown>; readonly legacy: boolean }> = [
+      { marker: { sentHash: promptHash(CHECKPOINT_SENT) }, legacy: false },
+      { marker: { sent: CHECKPOINT_SENT }, legacy: true },
+    ]
+    for (const item of cases) {
+      const { storage, h } = checkpointRecovery(item.marker)
+      const next = await h.settle({ prompt: conversation("one", "two") })
+      expect(next.error).toBeUndefined()
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.prompts()[0]).toContain("two")
+      expect(h.prompts()[0]).not.toContain("one")
+      // The recovery's own write settles the marker, so neither form survives (§3.1).
+      const row = storage.values.get(STORAGE_SESSION + "session-1") as { inflight?: unknown } | undefined
+      expect(row?.inflight).toBeUndefined()
+      if (item.legacy) expect(JSON.stringify(row)).not.toContain(CHECKPOINT_SENT)
+      await h.dispose()
+    }
+  })
+
+  test("a catch-up is proven by the hash of the whole prompt, prefix included", async () => {
+    // A catch-up prompt is the missed turns' text and then the payload. `last` is that whole
+    // string, so neither the payload nor its follow-up rendering is it: the hash is the only
+    // proof, and a 0.4.5 row that still carries the text is hashed when read.
+    const payload = transcript(conversation("one", "two")).users[1]!
+    const catchUp = `the turns Vibe missed\n\n${payload}`
+    const cases: ReadonlyArray<{ readonly marker: Record<string, unknown>; readonly legacy: boolean }> = [
+      { marker: { sentHash: promptHash(catchUp) }, legacy: false },
+      { marker: { sent: catchUp }, legacy: true },
+    ]
+    for (const item of cases) {
+      const storage = new MemoryStorage()
+      // One message accepted before the marker; the prompt carries the second.
+      storedRow(storage, 1, 2, 1, item.marker)
+      const h = harness(
+        {
+          load: {
+            replay: [
+              { accept: transcript(conversation("one")).seed, messageId: "u1" },
+              { accept: catchUp, messageId: "u2" },
+            ],
+          },
+          turns: [[{ text: "c" }]],
+        },
+        { storage },
+      )
+
+      const next = await h.settle({ prompt: conversation("one", "two", "three") })
+      expect(next.error).toBeUndefined()
+      // The recovered payload counts as delivered: only the message after it is sent.
+      expect(h.prompts()).toHaveLength(1)
+      expect(h.prompts()[0]).toContain("three")
+      expect(h.prompts()[0]).not.toContain("two")
+      if (item.legacy) expect(JSON.stringify(storage.values.get(STORAGE_SESSION + "session-1"))).not.toContain(catchUp)
+      await h.dispose()
+    }
+  })
+
+  test("a hash that does not match the replayed text proves nothing, and nothing is sent", async () => {
+    // The same row with the hash of another prompt: the count is right and the replay ends with
+    // a user message, but not the one the marker dispatched.
+    const { storage, h } = checkpointRecovery({ sentHash: promptHash(`${CHECKPOINT_SENT} and more`) })
+
+    const result = await h.settle({ prompt: conversation("one", "two") })
+    expect(String((result.error as Error).message)).toContain("does not contain the message")
+    expect(h.prompts()).toEqual([])
+    // The marker stays: what the previous request did is still unknown here.
+    expect(storage.values.get(STORAGE_SESSION + "session-1")).toMatchObject({ inflight: { count: 1 } })
     await h.dispose()
   })
 
@@ -3952,7 +4107,12 @@ describe("attached images", () => {
         role: "user",
         content: [
           { type: "text", text: "many" },
-          ...Array.from({ length: 9 }, () => ({ type: "file" as const, mediaType: "image/png", data: PNG })),
+          ...Array.from({ length: 9 }, (_, index) => ({
+            type: "file" as const,
+            mediaType: "image/png",
+            filename: `shot-${index + 1}.png`,
+            data: PNG,
+          })),
         ],
       },
     ]
@@ -3964,6 +4124,39 @@ describe("attached images", () => {
     // Every attachment is still named in the text, so the ninth is degraded to its
     // label rather than lost: nine labels means ten split parts.
     expect(String(blocks[0]!.text).split("[attachment: image/png]")).toHaveLength(10)
+    // The ninth is named once, with the reason: the drop is no longer silent.
+    expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([
+      'The image "shot-9.png" was not sent to Vibe: over the 8-image limit for one prompt.',
+    ])
+    await h.dispose()
+  })
+
+  test("every picture the prompt cannot send is named once, with its reason", async () => {
+    const h = harness({ imageCapability: true, turns: [[{ text: "a" }], [{ text: "b" }]] })
+    const prompt = (said: string): LanguageModelV3Prompt => [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: said },
+          { type: "file", mediaType: "image/avif", filename: "poster.avif", data: PNG },
+          { type: "file", mediaType: "image/png", filename: "huge.png", data: new Uint8Array(MAX_IMAGE_BYTES + 1) },
+          { type: "file", mediaType: "image/png", filename: "broken.png", data: "not base64!!" },
+        ],
+      },
+    ]
+    await h.settle({ prompt: prompt("first") })
+    expect(h.notified.filter((entry) => entry.level === "warning").map((entry) => entry.message)).toEqual([
+      'The image "poster.avif" was not sent to Vibe: unsupported type.',
+      'The image "huge.png" was not sent to Vibe: over the size limit.',
+      'The image "broken.png" was not sent to Vibe: invalid payload.',
+    ])
+    // The text label itself is unchanged, because the lineage hash covers it.
+    expect(String(sent(h)[0]!.text)).toContain("[attachment: image/avif, not sent: unsupported type]")
+
+    // The rewritten text seeds the same pictures again; each was already named, so the
+    // re-sent history says nothing.
+    await h.settle({ prompt: prompt("rewritten") })
+    expect(h.notified.filter((entry) => entry.level === "warning")).toHaveLength(3)
     await h.dispose()
   })
 

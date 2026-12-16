@@ -485,6 +485,9 @@ describe("the bridge attach", () => {
     await waitFor(() => (h.entries("mcp-tools").length > 0 ? true : undefined))
     expect(h.entries("mcp-spawn")).toHaveLength(1)
     expect(h.entries("mcp-tools")[0]!.tools).toEqual(["subagent"])
+    // One info line on the session's open says what was bridged: no toast, and the set
+    // itself is what a report needs when a subagent sees a narrower one than its parent.
+    expect(h.notified).toContainEqual({ level: "info", message: "tools.bridged session-1 subagent" })
     await h.dispose()
 
     // A reload declares the same server on session/load — with a token of that
@@ -2044,4 +2047,207 @@ describe("the provider stream hand-off", () => {
       await h.dispose()
     }
   })
+})
+
+describe("a native call beside a parked bridged call", () => {
+  /**
+   * One step in which the model calls a native tool and a bridged host tool at once.
+   * The native call is announced first and stays open until the test opens its gate;
+   * the bridged call is started without awaiting, as Vibe's own call would block the
+   * turn, so both are live in the same step.
+   */
+  const PARALLEL_TURN = [
+    { call: { id: "bash-1", tool: "bash", input: { command: "ls" } } },
+    { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+    { permission: { id: "c1" } },
+    { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+    { gate: "bash-finishes" },
+    { update: { id: "bash-1", status: "completed", text: "listing" } },
+  ]
+
+  /** The index of a part by kind and id, or -1 when the step does not carry it. */
+  function at(turn: LiveTurn, kind: "tool-call" | "tool-result", id: string): number {
+    return turn.parts.findIndex((part) => part.type === kind && part.toolCallId === id)
+  }
+
+  /** Every named native result is in the step, before the host call that ends it. */
+  function settledBeforeHost(turn: LiveTurn, toolCallId: string, ids: readonly string[]): void {
+    const hostAt = at(turn, "tool-call", toolCallId)
+    for (const id of ids) {
+      expect(at(turn, "tool-result", id)).toBeGreaterThanOrEqual(0)
+      expect(at(turn, "tool-result", id)).toBeLessThan(hostAt)
+    }
+    expect(finish(turn.parts)?.finishReason.unified).toBe("tool-calls")
+  }
+
+  /** Drives the turn the parallel scripts share until its park exists. */
+  async function parkedAgainst(h: Harness, signal?: AbortSignal): Promise<LiveTurn> {
+    const turn = h.driveLive({
+      prompt: userPrompt("both"),
+      tools: PASSED,
+      ...(signal === undefined ? {} : { signal }),
+    })
+    // The bridged call is parked while the native calls are still running.
+    await waitFor(() => (h.sessions.parkCount > 0 ? true : undefined))
+    return turn
+  }
+
+  test("the native result is emitted in the same step as its call, before the host call", async () => {
+    const h = harness({ turns: [PARALLEL_TURN] }, { hostTools: ["subagent"] })
+    await h.ready()
+    try {
+      const turn1 = await parkedAgainst(h)
+      // Its host call must not end the step before the native result arrives: OpenCode
+      // would settle without a result its provider-executed call promised.
+      h.open("bash-finishes")
+      const toolCallId = await parked(turn1)
+
+      expect(toolCalls(turn1.parts).find((part) => part.toolCallId === "bash-1")?.providerExecuted).toBe(true)
+      settledBeforeHost(turn1, toolCallId, ["bash-1"])
+
+      // The continuation carries the rest of the turn and no result for a call it
+      // never announced: that is the shape OpenCode rejects.
+      const turn2 = await h.settle({
+        prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
+      })
+      expect(turn2.error).toBeUndefined()
+      expect(turn2.parts.some((part) => part.type === "tool-result" && part.toolCallId === "bash-1")).toBe(false)
+      expect(turn2.parts.some((part) => part.type === "tool-call" && part.toolCallId === "bash-1")).toBe(false)
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("a native call that already settled does not delay the park", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "bash-1", tool: "bash", input: { command: "ls" } } },
+            { update: { id: "bash-1", status: "completed", text: "listing" } },
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { gate: "hold" },
+            { text: "after" },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    try {
+      const turn1 = await parkedAgainst(h)
+      const toolCallId = await parked(turn1)
+      settledBeforeHost(turn1, toolCallId, ["bash-1"])
+      const settling = h.settle({
+        prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
+      })
+      await waitFor(() => (h.events.some((entry) => entry.event === "turn.continuation") ? true : undefined))
+      h.open("hold")
+      await settling
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("the park waits for every native call the step announced", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            { call: { id: "bash-1", tool: "bash", input: { command: "one" } } },
+            { call: { id: "bash-2", tool: "bash", input: { command: "two" } } },
+            { call: { id: "c1", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { permission: { id: "c1" } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { gate: "bash-one" },
+            { update: { id: "bash-1", status: "completed", text: "one" } },
+            { gate: "bash-two" },
+            { update: { id: "bash-2", status: "completed", text: "two" } },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    try {
+      const turn1 = await parkedAgainst(h)
+      h.open("bash-one")
+      // The first result is in the step, but the second call is still open, so the
+      // host call must not have been injected yet.
+      await waitFor(() => (at(turn1, "tool-result", "bash-1") >= 0 ? true : undefined))
+      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      h.open("bash-two")
+      const toolCallId = await parked(turn1)
+      settledBeforeHost(turn1, toolCallId, ["bash-1", "bash-2"])
+      await h.settle({
+        prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
+      })
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("a second bridged call while the first waits is refused, not injected", async () => {
+    const h = harness(
+      {
+        turns: [
+          [
+            // The same announcement and wait as the cases above, plus a second bridged call.
+            ...PARALLEL_TURN.slice(0, 4),
+            { call: { id: "c2", tool: BRIDGED, input: SUBAGENT_INPUT } },
+            { mcpCallAsync: { tool: "subagent", input: SUBAGENT_INPUT } },
+            { gate: "bash-finishes" },
+            { update: { id: "bash-1", status: "completed", text: "listing" } },
+          ],
+        ],
+      },
+      { hostTools: ["subagent"] },
+    )
+    await h.ready()
+    try {
+      const turn1 = await parkedAgainst(h)
+      // The second call is answered while the first park is still waiting, so it never
+      // gains a host call of its own.
+      const refused = await waitFor(() => (h.entries("mcp-result").length > 0 ? mcpResult(h, 0) : undefined))
+      expect(refused.isError).toBe(true)
+      expect(refused.content[0]?.text).toContain("already parked")
+      h.open("bash-finishes")
+      const toolCallId = await parked(turn1)
+      expect(hostCallCount(turn1)).toBe(1)
+      settledBeforeHost(turn1, toolCallId, ["bash-1"])
+      await h.settle({
+        prompt: continuation("both", toolCallId, { type: "text", value: "child working" }),
+      })
+      await turn1.done
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
+
+  test("an interrupt while the park waits abandons it without a host call", async () => {
+    const h = harness(
+      // The same announcement and park as the cases above, held open until the abort.
+      { turns: [[...PARALLEL_TURN.slice(0, 4), { gate: "never" }]] },
+      { hostTools: ["subagent"], cancelSettleMs: 300 },
+    )
+    await h.ready()
+    try {
+      const abort = new AbortController()
+      const turn1 = await parkedAgainst(h, abort.signal)
+      abort.abort()
+      await turn1.done
+      // No host call was ever injected, so no native execution outlived the step.
+      expect(turn1.parts.some((part) => part.type === "tool-call" && part.toolCallId?.startsWith("host-"))).toBe(false)
+      expect(finish(turn1.parts)?.finishReason.unified).toBe("stop")
+      expect(h.sessions.parkCount).toBe(0)
+      expect(h.events.some((entry) => entry.event === "park.abandoned")).toBe(true)
+    } finally {
+      await h.dispose()
+    }
+  }, 30_000)
 })
