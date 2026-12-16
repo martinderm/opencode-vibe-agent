@@ -41,9 +41,11 @@ export const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
  * A Windows drive path that a diagnostic must keep verbatim even when a file name inside
  * it looks like an opaque token. Only drive-letter paths are preserved; POSIX paths and URL
  * spans stay under the ordinary credential/token rules so query secrets and URL userinfo
- * cannot bypass redaction. The surrounding whitespace/punctuation ends the candidate.
+ * cannot bypass redaction. The surrounding whitespace/punctuation ends the candidate, and
+ * `: ? * =` end it too: those characters are invalid inside a Windows path (apart from the
+ * drive colon) and otherwise let an attached query or named credential ride along verbatim.
  */
-const PATH_CANDIDATE = /(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;]+/g
+const PATH_CANDIDATE = /(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:?*=]+/g
 /** A password embedded in a URL authority (`scheme://user:password@host`) is a credential. */
 const URL_USERINFO = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi
 

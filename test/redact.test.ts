@@ -106,6 +106,19 @@ describe("sanitizePreservingPaths", () => {
     expect(userinfo).toBe("connect https://user:[redacted]@host/x failed")
   })
 
+  test("credentials attached to a preserved path are still redacted", () => {
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const secret = "A".repeat(40)
+    const query = sanitizePreservingPaths(`denied ${blob}?token=${secret}`)
+    expect(query).toContain(blob)
+    expect(query).toContain("token=[redacted]")
+    expect(query).not.toContain(secret)
+    const named = sanitizePreservingPaths(`denied ${blob}:MISTRAL_API_KEY=${secret}`)
+    expect(named).toContain(blob)
+    expect(named).toContain("MISTRAL_API_KEY=[redacted]")
+    expect(named).not.toContain(secret)
+  })
+
   test("redacts POSIX paths and bare slash tokens like ordinary opaque tokens", () => {
     const bare = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
     expect(sanitizePreservingPaths(`x /${bare} y`)).toBe("x [redacted] y")
