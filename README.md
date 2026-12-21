@@ -29,7 +29,7 @@ Vibe home.
 
 ## Requirements
 
-- **OpenCode V2**, built against `@opencode/plugin` 2.6.0 and the AI SDK `LanguageModelV3` interface. It works on
+- **OpenCode V2**, built against `@opencode/plugin` 2.6.6 and the AI SDK `LanguageModelV3` interface. It works on
   2.4.2 and later. A desktop app of 2.4.2 through 2.5.x loads no notice from this package, so there the TUI is where
   they appear; 2.6.0's shows them through the Psychoscript plugin the package ships
   (`src/gui-experimental/plugin.toml`) ([The startup notice](#the-startup-notice)).

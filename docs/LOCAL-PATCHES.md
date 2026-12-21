@@ -25,3 +25,10 @@ the local behavior is documented here.
   repair.
 - An unexpected defect in the refresh itself reports `refresh.failed` (with
   those paths) instead of disappearing into the flight.
+
+## Dependency pins
+
+- `@opencode/client`, `@opencode/plugin` and `@opencode/schema` are pinned to
+  exact 2.6.6, and `@ai-sdk/provider` to exact 3.0.19, with `bun.lock` matching.
+  Upstream 0.5.1 pins the three OpenCode packages to 2.6.0 and the provider to
+  3.0.8.
