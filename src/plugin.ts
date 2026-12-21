@@ -59,6 +59,7 @@ import {
 } from "./acp/sessions.ts"
 import type { BridgeOptions } from "./acp/bridge.ts"
 import { compactSummary } from "./acp/compaction.ts"
+import { diagnosticText } from "./acp/client.ts"
 import type { RequestContent } from "./model/prompt.ts"
 import { formSource } from "./acp/forms.ts"
 import { discover, strongest, type CatalogModel, type DiscoverInput, type Discovery } from "./catalog.ts"
@@ -66,7 +67,7 @@ import { mayAdopt, titleRequest } from "./title.ts"
 import { VibeLanguageModel } from "./model/language-model.ts"
 import { outputLimits, readLimits, type Limits, type PublishedModel } from "./model/limits.ts"
 import { readPrices } from "./model/pricing.ts"
-import { sanitize } from "./redact.ts"
+import { sanitize, sanitizePreservingPaths } from "./redact.ts"
 import { LogFile } from "./log.ts"
 import { bundledSkill, registerSkill } from "./skill.ts"
 import {
@@ -944,9 +945,15 @@ export function discoveryInput(input: {
  */
 export function discoveryFailureLine(error: unknown, stopped: boolean): string | undefined {
   if (stopped) return undefined
-  const reason = error instanceof Error ? error.message : String(error)
+  const rawDiagnostic = diagnosticText(error)
+  const reason =
+    rawDiagnostic !== undefined && rawDiagnostic.trim().length > 0
+      ? rawDiagnostic
+      : error instanceof Error
+        ? error.message
+        : String(error)
   const cause = (error as { cause?: { message?: string } }).cause?.message
-  return `${FAILED}${sanitize(cause ? `${reason} <- ${cause}` : reason)}`
+  return `${FAILED}${sanitizePreservingPaths(cause ? `${reason} <- ${cause}` : reason)}`
 }
 
 /**
@@ -977,7 +984,7 @@ export function discoveryFailureLog(cause: unknown, stopped: boolean): string | 
  * nothing printable in it still reports that it happened.
  */
 function failureText(cause: unknown): string {
-  const text = sanitize(cause, 400).trim()
+  const text = sanitizePreservingPaths(cause, 400).trim()
   return text.length === 0 ? "no reason reported" : text
 }
 

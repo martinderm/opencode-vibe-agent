@@ -7,6 +7,14 @@
 
 const DEFAULT_LIMIT = 2_000
 
+function textOf(value: unknown): string {
+  try {
+    return typeof value === "string" ? value : value instanceof Error ? value.message : String(value)
+  } catch {
+    return "unprintable value"
+  }
+}
+
 /** Long opaque tokens are the shape of a key; short words are not. */
 const TOKEN = /[A-Za-z0-9_\-+/=]{32,}/g
 /**
@@ -30,25 +38,57 @@ const KEYED = /\b(?:sk|pk|api[_-]?key)[-_][A-Za-z0-9_-]{8,}/gi
 export const CONTROL = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g
 
 /**
+ * A Windows drive path that a diagnostic must keep verbatim even when a file name inside
+ * it looks like an opaque token. Only drive-letter paths are preserved; POSIX paths and URL
+ * spans stay under the ordinary credential/token rules so query secrets and URL userinfo
+ * cannot bypass redaction. The surrounding whitespace/punctuation ends the candidate, and
+ * `: ? * =` end it too: those characters are invalid inside a Windows path (apart from the
+ * drive colon) and otherwise let an attached query or named credential ride along verbatim.
+ */
+const PATH_CANDIDATE = /(?<![A-Za-z0-9_])[A-Za-z]:\\[^\s"'<>|,;:?*=]+/g
+/** A password embedded in a URL authority (`scheme://user:password@host`) is a credential. */
+const URL_USERINFO = /(\b[A-Za-z][A-Za-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi
+
+/**
  * Caps and redacts `value`. A limit of zero or less means "the default": an
  * unbounded message is not an option at this boundary.
  */
 export function sanitize(value: unknown, limit = DEFAULT_LIMIT): string {
   const size = limit > 0 ? limit : DEFAULT_LIMIT
-  let text: string
-  try {
-    text = typeof value === "string" ? value : value instanceof Error ? value.message : String(value)
-  } catch {
-    text = "unprintable value"
-  }
-  text = text
+  const text = textOf(value)
     .replace(CONTROL, "")
+    .replace(URL_USERINFO, "$1[redacted]$3")
     .replace(BEARER, "$1$2[redacted]")
     // After the named rule, so a name beside the value keeps its own rendering, and before
     // the length rule, which then only sees what this one did not already take.
     .replace(KEYED, "[redacted]")
     .replace(TOKEN, "[redacted]")
   return text.length > size ? `${text.slice(0, size)}…` : text
+}
+
+/**
+ * Caps and redacts `value` like `sanitize`, but keeps Windows drive-path spans verbatim so
+ * a denied file path (for example a long token-shaped Vibe temp blob name) remains
+ * actionable in the notice. Named secrets, URL credentials and non-path tokens are still
+ * redacted.
+ */
+export function sanitizePreservingPaths(value: unknown, limit = DEFAULT_LIMIT): string {
+  const size = limit > 0 ? limit : DEFAULT_LIMIT
+  const paths: string[] = []
+  const masked = textOf(value)
+    .replace(CONTROL, "")
+    .replace(PATH_CANDIDATE, (match) => {
+      const index = paths.length
+      paths.push(match)
+      return `\u0000PATH${index}\u0000`
+    })
+  const cleaned = masked
+    .replace(URL_USERINFO, "$1[redacted]$3")
+    .replace(BEARER, "$1$2[redacted]")
+    .replace(KEYED, "[redacted]")
+    .replace(TOKEN, "[redacted]")
+    .replace(/\u0000PATH(\d+)\u0000/g, (_whole, index: string) => paths[Number(index)] ?? "")
+  return cleaned.length > size ? `${cleaned.slice(0, size)}…` : cleaned
 }
 
 /** Keeps the tail of a stream so a long-running child cannot grow it. */

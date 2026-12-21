@@ -4,7 +4,7 @@
 // path can leak into a message the host shows. Both go through `sanitize`.
 
 import { describe, expect, test } from "bun:test"
-import { Tail, sanitize } from "../src/redact.ts"
+import { Tail, sanitize, sanitizePreservingPaths } from "../src/redact.ts"
 
 describe("sanitize", () => {
   test("it caps a long message", () => {
@@ -59,6 +59,10 @@ describe("sanitize", () => {
     }
   })
 
+  test("URL userinfo passwords are redacted", () => {
+    expect(sanitize("https://user:SuperSecretPassw0rd@host/x")).toBe("https://user:[redacted]@host/x")
+  })
+
   test("control sequences are stripped", () => {
     expect(sanitize("ok\u0000\u001b\n\r")).toBe("ok\n\r")
   })
@@ -74,6 +78,54 @@ describe("sanitize", () => {
       },
     }
     expect(sanitize(hostile)).toContain("unprintable")
+  })
+})
+
+describe("sanitizePreservingPaths", () => {
+  test("keeps a token-shaped blob path intact while still redacting other tokens", () => {
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const text = `Windows denies this account access to ${blob} (token ${"A".repeat(40)})`
+    const cleaned = sanitizePreservingPaths(text)
+    expect(cleaned).toContain(blob)
+    expect(cleaned).toContain("token [redacted]")
+  })
+
+  test("keeps a Windows path only up to whitespace and redacts a token after it", () => {
+    const token = `blob-${"a".repeat(40)}`
+    const cleaned = sanitizePreservingPaths(`denied C:\\Users\\name with space\\${token}`)
+    expect(cleaned).toBe("denied C:\\Users\\name with space\\[redacted]")
+  })
+
+  test("URL query and userinfo credentials are not bypassed by path preservation", () => {
+    const api = sanitizePreservingPaths(
+      "GET https://api.mistral.ai/v1/models?api_key=sk-abc123def456 failed",
+    )
+    expect(api).toContain("api_key=[redacted]")
+    expect(api).not.toContain("sk-abc123def456")
+    const userinfo = sanitizePreservingPaths("connect https://user:SuperSecretPassw0rd@host/x failed")
+    expect(userinfo).toBe("connect https://user:[redacted]@host/x failed")
+  })
+
+  test("credentials attached to a preserved path are still redacted", () => {
+    const blob = "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const secret = "A".repeat(40)
+    const query = sanitizePreservingPaths(`denied ${blob}?token=${secret}`)
+    expect(query).toContain(blob)
+    expect(query).toContain("token=[redacted]")
+    expect(query).not.toContain(secret)
+    const named = sanitizePreservingPaths(`denied ${blob}:MISTRAL_API_KEY=${secret}`)
+    expect(named).toContain(blob)
+    expect(named).toContain("MISTRAL_API_KEY=[redacted]")
+    expect(named).not.toContain(secret)
+  })
+
+  test("redacts POSIX paths and bare slash tokens like ordinary opaque tokens", () => {
+    const bare = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGH"
+    expect(sanitizePreservingPaths(`x /${bare} y`)).toBe("x [redacted] y")
+    const posix = "/usr/local/home/user/.vibe/logs/session/plugins/tmp/blob-7e11bbf5825c117f-4e43075fc79576dc"
+    const cleaned = sanitizePreservingPaths(`denied ${posix}\u0000\u001b`)
+    expect(cleaned).not.toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
+    expect(cleaned).toContain("[redacted]")
   })
 })
 
