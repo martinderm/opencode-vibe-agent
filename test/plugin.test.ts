@@ -36,9 +36,11 @@ import {
   missingModel,
   catalogueRefresh,
   commandRaise,
+  discoveryContext,
   discoveryFailureLine,
   discoveryFailureLog,
   discoveryInput,
+  refreshFailureLine,
   modelInfo,
   modelRequest,
   optionFailure,
@@ -598,6 +600,35 @@ describe("a failed discovery reports itself", () => {
     expect(line).not.toContain("SuperSecretPassw0rd")
     expect(line).not.toContain(bare)
   })
+
+  test("an access-denied discovery keeps the error and names the relevant paths", () => {
+    const env = {
+      VIBE_HOME: "C:\\Users\\dagobert-ai\\.vibe",
+      XDG_CONFIG_HOME: "D:\\users\\dagobert\\.opencode\\config",
+      XDG_DATA_HOME: "D:\\users\\dagobert\\.opencode\\data",
+    }
+    const context = discoveryContext(env, "C:\\Users\\dagobert-ai")
+    const error = new Error(
+      "vibe-acp session/new failed: Windows denies this account access to " +
+        "C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc",
+    )
+    const line = discoveryFailureLog(error, false, context)
+    expect(line).toContain("discovery.failed")
+    expect(line).toContain("Windows denies this account access")
+    expect(line).toContain("blob-7e11bbf5825c117f-4e43075fc79576dc")
+    expect(line).toContain("plugin temp C:\\Users\\dagobert-ai\\.vibe\\logs\\session\\plugins\\tmp")
+    expect(line).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
+    expect(line).toContain("settings D:\\users\\dagobert\\.opencode\\config\\opencode\\vibe-agent.json")
+    expect(line).toContain("plugin log D:\\users\\dagobert\\.opencode\\data\\opencode\\log\\opencode-vibe-agent.log")
+  })
+
+  test("an unexpected refresh defect names itself and keeps its path", () => {
+    const line = refreshFailureLine(
+      new Error("could not read C:\\Users\\dagobert-ai\\.vibe\\logs\\tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc"),
+    )
+    expect(line).toContain("refresh.failed")
+    expect(line).toContain("tmp\\blob-7e11bbf5825c117f-4e43075fc79576dc")
+  })
 })
 
 describe("a refresh reports what it published", () => {
@@ -607,6 +638,11 @@ describe("a refresh reports what it published", () => {
     expect(catalogEmptyLine()).toBe(
       "catalog.empty discovery returned no models; the provider keeps the model list it had",
     )
+    expect(
+      catalogEmptyLine(
+        "profile C:\\Users\\dagobert-ai; vibe home C:\\Users\\dagobert-ai\\.vibe; catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json",
+      ),
+    ).toContain("catalog cache C:\\Users\\dagobert-ai\\.vibe\\model_catalog_cache.json")
   })
 
   test("a catalogue that could not be published carries its reason", () => {

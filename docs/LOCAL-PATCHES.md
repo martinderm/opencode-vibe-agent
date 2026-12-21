@@ -16,3 +16,12 @@ the local behavior is documented here.
 - ACP `translate()` always builds its Error messages with `sanitize()`. The raw
   child diagnostic is kept off the Error object in a private `WeakMap`
   (`diagnosticText`) and re-read only by the discovery boundary.
+
+## Discovery diagnostics
+
+- `discovery.failed` and `catalog.empty` notices append `discoveryContext`:
+  the profile directory, Vibe home, catalog cache, plugin temp directory,
+  settings file and plugin log file, so a Windows access denial names what to
+  repair.
+- An unexpected defect in the refresh itself reports `refresh.failed` (with
+  those paths) instead of disappearing into the flight.
